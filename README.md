@@ -1,27 +1,47 @@
 # BloodVM
 
-[![CI](https://github.com/ashutoshpw/bloodvm/actions/workflows/ci.yml/badge.svg)](https://github.com/ashutoshpw/bloodvm/actions/workflows/ci.yml)
+[![CI](https://github.com/ashutoshpw/blood-vm/actions/workflows/ci.yml/badge.svg)](https://github.com/ashutoshpw/blood-vm/actions/workflows/ci.yml)
 
-BloodVM runs Linux microVMs on Linux with KVM and on Apple silicon Macs with Hypervisor.framework. It’s written in [Blood](https://blood-lang.org) and uses only the Blood standard library.
+**BloodVM is an independent alternative to [Firecracker](https://github.com/firecracker-microvm/firecracker), written in [Blood](https://blood-lang.org).** It runs Linux microVMs directly on Linux KVM or Apple’s Hypervisor.framework on Apple silicon Macs. You can build and run it without installing Firecracker.
 
-You can boot a guest from a JSON file or control it over a Unix socket. BloodVM implements a subset of Firecracker 1.19’s API, CLI and configuration format. Check [compatibility and known gaps](docs/status.md) before using existing tooling.
+BloodVM implements a subset of Firecracker 1.19’s API, command-line options and JSON configuration format. Existing clients can reuse supported requests. Check the [feature comparison and migration limits](docs/status.md#firecracker-and-bloodvm) before switching.
 
 > **Experimental.** Run only trusted guests. BloodVM has not undergone a security audit.
 
-[![BloodVM copies memory pages from a running Linux microVM into a snapshot](docs/media/bloodvm.webp)](docs/media/bloodvm.mp4)
+[![An API client starts fresh Linux guests after BloodVM replaces Firecracker above the same KVM host](docs/media/bloodvm.webp)](docs/media/bloodvm.mp4)
 
-[Watch the 23-second animation](docs/media/bloodvm.mp4) to follow a Firecracker API request through boot, live snapshot preparation and restore into a second microVM.
+[Watch the 35-second animation](docs/media/bloodvm.mp4) to see where BloodVM fits, how it manages a guest and how it prepares a snapshot.
+
+## What does BloodVM replace?
+
+On Linux, BloodVM takes Firecracker’s place as the user-space virtual machine monitor (VMM). KVM remains the host’s virtualization interface. For example, when a client sends `PUT /actions` with `{"action_type":"InstanceStart"}`, BloodVM parses the request and starts the configured guest itself.
+
+| Design choice | BloodVM today | If BloodVM embedded Firecracker |
+| --- | --- | --- |
+| Implementation | Blood with a small C helper | A Blood front end plus Firecracker’s Rust implementation |
+| VM execution | BloodVM calls the host hypervisor directly | Firecracker would run the guest on KVM |
+| Runtime dependency | No Firecracker code or process required | The application would include or invoke Firecracker |
+| Device models | BloodVM implements virtio, storage, networking and other devices | Firecracker would supply the device models |
+| Performance and snapshots | BloodVM controls the I/O path, dirty tracking and snapshot format | Changes to those paths would require integrating with Firecracker internals |
+
+The [architecture guide](docs/architecture.md#where-firecracker-fits) traces the implementation. The animation shows a change of monitor between boots. Start fresh guests when switching. BloodVM cannot resume a Firecracker snapshot.
 
 ## Quickstart
 
 Boot Ubuntu 24.04 on an **x86-64 or arm64 Linux host**. You’ll need `curl`, `tar` and write access to `/dev/kvm`. If your system uses the `kvm` group, run `sudo usermod -aG kvm "$USER"` and log out and back in.
 
-The following commands download BloodVM v0.1.0 and about 150 MB of guest files from Firecracker’s public test images. The guest uses two vCPUs, 512 MiB of RAM and a read-only root disk.
+[Build BloodVM](#build-from-source) for your host first, then run these commands from the repository root. They use your local binary if available. The archive fallback requires a published v0.1.0 release.
+
+The example downloads about 150 MB of public guest images from Firecracker’s test infrastructure. These are a Linux kernel and an Ubuntu root filesystem. BloodVM boots them with two vCPUs, 512 MiB of RAM and a read-only root disk.
 
 ```sh
 mkdir bloodvm-quickstart && cd bloodvm-quickstart
 arch=$(uname -m)
-curl -fsSL https://github.com/ashutoshpw/bloodvm/releases/download/v0.1.0/bloodvm-v0.1.0-$arch.tgz | tar xz --strip-components 1
+if [ -x "../.build/bloodvm-$arch" ]; then
+  cp "../.build/bloodvm-$arch" ./bloodvm
+else
+  curl -fsSL https://github.com/ashutoshpw/blood-vm/releases/download/v0.1.0/bloodvm-v0.1.0-$arch.tgz | tar xz --strip-components 1
+fi
 guest=https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261223-b7cee793f541-0/$arch
 curl -fsSL -o kernel $guest/vmlinux-6.1.188
 curl -fsSL -o ubuntu.squashfs $guest/ubuntu-24.04.squashfs

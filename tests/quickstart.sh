@@ -7,7 +7,7 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 awk '/^## Quickstart/ { on = 1 } on && /^```$/ { exit } code { print } on && /^```sh$/ { code = 1 }' "$readme" > "$work/commands"
 if [ $# = 1 ]; then
   case $1 in /*) package=$1;; *) package=$PWD/$1;; esac
-  sed -i "s|^curl .*bloodvm-v.*|tar xzf '$package' --strip-components 1|" "$work/commands"
+  sed -i "s|^[[:space:]]*curl .*bloodvm-v.*|tar xzf '$package' --strip-components 1|" "$work/commands"
 fi
 cat "$work/commands"
 cd "$work"
