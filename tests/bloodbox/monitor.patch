@@ -1,0 +1,76 @@
+diff --git a/deploy/install.sh b/deploy/install.sh
+index dea852f..f546816 100755
+--- a/deploy/install.sh
++++ b/deploy/install.sh
+@@ -9,3 +9,2 @@ set -euo pipefail
+
+-firecracker_version=v1.19.0
+ kernel_base=https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261223-b7cee793f541-0
+@@ -15,6 +14,4 @@ case $arch in
+   x86_64)
+-    firecracker_sha=400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8caaab2cf9dc9df5d4a
+     kernel_sha=bb7efee17a28f5b360fc7e60f25e5cc74b0cf12106e6aee05e9b6193b9028569 ;;
+   aarch64)
+-    firecracker_sha=73ff6d342a3a318c8c233325dbcbc422ee40713ea174d53c190bf76cd2f6d19d
+     kernel_sha=9eb3a710ba2a82a51049c0fd0493b0178fb4073c3d8996fb01cbf1efc193a6dc ;;
+@@ -55,7 +52,3 @@ download() { # url, sha256, file
+
+-echo "Installing Firecracker $firecracker_version"
+-name=firecracker-$firecracker_version-$arch
+-download "https://github.com/firecracker-microvm/firecracker/releases/download/$firecracker_version/$name.tgz" "$firecracker_sha" "$work/firecracker.tgz"
+-tar -xzf "$work/firecracker.tgz" -C "$work"
+-install -m 755 "$work/release-$firecracker_version-$arch/$name" /usr/local/bin/firecracker
++install -m 755 "${BLOODVM:?missing monitor}" /usr/local/bin/bloodvm
+
+diff --git a/rust/server/src/firecracker.rs b/rust/server/src/firecracker.rs
+index 314b59d..1f3a8fc 100644
+--- a/rust/server/src/firecracker.rs
++++ b/rust/server/src/firecracker.rs
+@@ -313,3 +313,3 @@ impl Firecracker {
+         }
+-        let mut process = Command::new("firecracker")
++        let mut process = Command::new("bloodvm")
+             .args(["--api-sock", "api.sock", "--id", &spec.id])
+@@ -324,3 +324,3 @@ impl Firecracker {
+             .spawn()
+-            .map_err(|error| failed("firecracker", &error))?;
++            .map_err(|error| failed("bloodvm", &error))?;
+         let console = Console::default();
+@@ -353,3 +353,3 @@ impl Firecracker {
+                 return Err(VmError(format!(
+-                    "firecracker did not start: {}",
++                    "bloodvm did not start: {}",
+                     console.last_line()
+@@ -527,5 +527,5 @@ impl Firecracker {
+             Ok(Ok(Ok(()))) => Ok(()),
+-            Ok(Ok(Err(reason))) => Err(VmError(format!("firecracker: {reason}"))),
+-            Ok(Err(error)) => Err(failed("firecracker", &error)),
+-            Err(_) => Err(VmError(format!("firecracker: {path} took too long"))),
++            Ok(Ok(Err(reason))) => Err(VmError(format!("bloodvm: {reason}"))),
++            Ok(Err(error)) => Err(failed("bloodvm", &error)),
++            Err(_) => Err(VmError(format!("bloodvm: {path} took too long"))),
+         }
+@@ -1046,3 +1046,3 @@ fn kill_leftover(folder: &Path) {
+     let command = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+-    let is_this_vm = command.starts_with(b"firecracker\0")
++    let is_this_vm = command.starts_with(b"bloodvm\0")
+         && command
+diff --git a/scripts/e2e.sh b/scripts/e2e.sh
+index df3f9a0..73d82f0 100755
+--- a/scripts/e2e.sh
++++ b/scripts/e2e.sh
+@@ -154,3 +154,3 @@ nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
+   clock() { local ahead; ahead=$(($(run "$1" 'date +%s' | head -1) - $(date +%s))); [ "${ahead#-}" -le 2 ] && echo right || echo "$ahead s off"; }
+-  vms() { pgrep -xc firecracker || true; }
++  vms() { pgrep -xc bloodvm || true; }
+   loop=$(api POST "/sandboxes/$base/processes" -d '{"command":"while sleep 1; do echo tick; done"}' | jq .id)
+@@ -243,3 +243,3 @@ nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
+
+-  pkill -KILL -f "firecracker.*$second"
++  pkill -KILL -f "^bloodvm --api-sock api\.sock --id $second( |$)"
+   check "a crashed VM is noticed" failed "$(wait_for "$second" failed)"
+@@ -266,3 +266,3 @@ check "every sandbox is gone" 0 "$(api GET /sandboxes | jq length)"
+ if [ "$backend" = firecracker ]; then
+-  check "no VM is left" "" "$(pgrep -x firecracker || true)"
++  check "no VM is left" "" "$(pgrep -x bloodvm || true)"
+   check "no disk is left" "" "$(find /var/lib/bloodbox/vms /var/lib/bloodbox/saved -mindepth 1)"
