@@ -1,0 +1,351 @@
+/// The virtio memory balloon (virtio 1.2, section 5.5).
+///
+/// The guest gives up pages by queueing their numbers, and the host takes the
+/// memory back. Nothing the guest reports is trusted: it only ever decides which
+/// of its own pages lose their contents.
+namespace vmm.balloon
+
+const F_STATS: u64 = 1 << 1
+const F_DEFLATE_ON_OOM: u64 = 1 << 2
+const F_FREE_PAGE_HINT: u64 = 1 << 3
+const F_FREE_PAGE_REPORTING: u64 = 1 << 5
+
+const PAGE_SHIFT: u64 = 12
+const MIB_TO_PAGES: u32 = 256
+/// The most page numbers one buffer may hold, and the most Linux sends.
+const MAX_PAGES: u64 = 256
+
+const STAT_SIZE: u64 = 10
+const MAX_STATS: u64 = 256
+
+/// Where the driver writes how many pages it holds.
+const CONFIG_ACTUAL: u64 = 4
+
+// Hinting commands. Larger numbers name a run.
+const HINT_STOP: u32 = 0
+const HINT_DONE: u32 = 1
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Config {
+    pub amount_mib: u32
+    pub deflate_on_oom: bool
+    /// Seconds between statistics updates; zero turns statistics off.
+    pub stats_polling_interval_s: u16 = 0
+    pub free_page_hinting: bool = false
+    pub free_page_reporting: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error { NotFound, NotActive, HintingDisabled, StatsDisabled, StatsStateChange, TooLarge { amount_mib: u32 } }
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotFound => "No balloon device found."
+        .NotActive => "Device not activated yet."
+        .HintingDisabled => "Attempting to use hinting when not enabled"
+        .StatsDisabled => "Received stats query when stats are disabled."
+        .StatsStateChange => "Statistics cannot be enabled/disabled after activation."
+        // Firecracker names the refused size here, not the limit.
+        .TooLarge { amount_mib } => "Requested memory should be less than ${amount_mib}MiB"
+    }
+}
+
+/// What the guest last reported, in the shape of Firecracker's API.
+@derive(std.Json, Eq, Show)
+pub struct Stats {
+    pub target_pages: u32 = 0
+    pub actual_pages: u32 = 0
+    pub target_mib: u32 = 0
+    pub actual_mib: u32 = 0
+    @std.Json(omit_empty) pub swap_in: Option<u64> = .None
+    @std.Json(omit_empty) pub swap_out: Option<u64> = .None
+    @std.Json(omit_empty) pub major_faults: Option<u64> = .None
+    @std.Json(omit_empty) pub minor_faults: Option<u64> = .None
+    @std.Json(omit_empty) pub free_memory: Option<u64> = .None
+    @std.Json(omit_empty) pub total_memory: Option<u64> = .None
+    @std.Json(omit_empty) pub available_memory: Option<u64> = .None
+    @std.Json(omit_empty) pub disk_caches: Option<u64> = .None
+    @std.Json(omit_empty) pub hugetlb_allocations: Option<u64> = .None
+    @std.Json(omit_empty) pub hugetlb_failures: Option<u64> = .None
+    @std.Json(omit_empty) pub oom_kill: Option<u64> = .None
+    @std.Json(omit_empty) pub alloc_stall: Option<u64> = .None
+    @std.Json(omit_empty) pub async_scan: Option<u64> = .None
+    @std.Json(omit_empty) pub direct_scan: Option<u64> = .None
+    @std.Json(omit_empty) pub async_reclaim: Option<u64> = .None
+    @std.Json(omit_empty) pub direct_reclaim: Option<u64> = .None
+}
+
+/// Records statistic `tag` (virtio 1.2, section 5.5.6.4). Unknown tags are skipped.
+priv fn Stats.record(mut s: Stats, tag: u16, value: u64) {
+    let v = Option.Some(value)
+    match tag {
+        0 => { s.swap_in = v }
+        1 => { s.swap_out = v }
+        2 => { s.major_faults = v }
+        3 => { s.minor_faults = v }
+        4 => { s.free_memory = v }
+        5 => { s.total_memory = v }
+        6 => { s.available_memory = v }
+        7 => { s.disk_caches = v }
+        8 => { s.hugetlb_allocations = v }
+        9 => { s.hugetlb_failures = v }
+        10 => { s.oom_kill = v }
+        11 => { s.alloc_stall = v }
+        12 => { s.async_scan = v }
+        13 => { s.direct_scan = v }
+        14 => { s.async_reclaim = v }
+        15 => { s.direct_reclaim = v }
+        _ => {}
+    }
+}
+
+/// How far a free page hinting run has got.
+@derive(std.Json, Copy, Eq, Show)
+pub struct HintingStatus {
+    /// The last command given to the guest.
+    pub host_cmd: u32 = 0
+    /// The run the guest last said it is reporting for.
+    pub guest_cmd: Option<u32> = .None
+}
+
+/// What each queue carries. Queues of features that are off don't exist.
+@derive(std.Json, Copy, Eq, Show)
+priv enum Job { Inflate, Deflate, Stats, Hint, Report }
+
+@derive(std.Json)
+pub struct Balloon {
+    priv options: Config
+    priv jobs: Vec<Job>
+    priv target: u32
+    priv actual: u32 = 0
+    priv stats: Stats = Stats {}
+    /// The statistics buffer the device keeps until it wants fresh numbers.
+    priv held: Option<u16> = .None
+    priv hinting: HintingStatus = HintingStatus {}
+    priv last_run: u32 = 0
+    /// Let the guest have its pages back as soon as a run ends.
+    priv acknowledge: bool = false
+}
+
+/// Builds the balloon for a guest with `memory_mib` of memory, and its device.
+pub fn Balloon.new(options: Config, memory_mib: u64, line: u32) -> (vmm.virtio.Device, Balloon) fails { Error } {
+    if options.amount_mib.to_u64() > memory_mib { fail Error.TooLarge { amount_mib: options.amount_mib } }
+    let jobs: Vec<Job> = [.Inflate, .Deflate]
+    let features: u64 = if options.deflate_on_oom { F_DEFLATE_ON_OOM } else { 0 }
+    if options.stats_polling_interval_s > 0 { jobs.push(.Stats); features |= F_STATS }
+    if options.free_page_hinting { jobs.push(.Hint); features |= F_FREE_PAGE_HINT }
+    if options.free_page_reporting { jobs.push(.Report); features |= F_FREE_PAGE_REPORTING }
+    let sizes: Vec<u16> = [256u16 for _ in jobs]
+    let b = Balloon { options: options.clone(), jobs, target: options.amount_mib * MIB_TO_PAGES }
+    (vmm.virtio.Device.new(vmm.virtio.ID_BALLOON, line, features, b.space(), sizes).without_event_index(), b)
+}
+
+/// Configuration space: `num_pages`, `actual`, `free_page_hint_cmd_id`.
+priv fn Balloon.space(b: Balloon) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(12)
+    out.put_u32_le(0, b.target)
+    out.put_u32_le(CONFIG_ACTUAL, b.actual)
+    out.put_u32_le(8, b.hinting.host_cmd)
+    out.into_vec()
+}
+
+/// Does what a register store asked for.
+pub fn Balloon.handle(mut b: Balloon, mut d: vmm.virtio.Device, event: vmm.virtio.Event) needs { vmm.Ram, vmm.Irq, vmm.Reclaim } {
+    match event {
+        .Notify { queue } => if queue < b.jobs.len() { b.serve(mut d, queue) }
+        .Config { at, size, value } => if at == CONFIG_ACTUAL && size == 4 {
+            b.actual = (value & 0xffff_ffff).to_u32()
+            d.config = b.space()
+        }
+        .Reset => {
+            b.actual = 0
+            b.stats = Stats {}
+            b.held = .None
+            b.hinting = HintingStatus {}
+            d.config = b.space()
+        }
+        _ => {}
+    }
+}
+
+priv fn Balloon.serve(mut b: Balloon, mut d: vmm.virtio.Device, queue: u64) needs { vmm.Ram, vmm.Irq, vmm.Reclaim } {
+    match b.jobs[queue] {
+        .Inflate => d.serve(queue) { mut q => try inflate(mut q) }
+        .Deflate => d.serve(queue) { mut q => try deflate(mut q) }
+        .Stats => d.serve(queue) { mut q => try b.collect(mut q, false) }
+        .Report => d.serve(queue) { mut q => try report(mut q) }
+        .Hint => {
+            let ended = false
+            d.serve(queue) { mut q => try b.hint(mut q, mut ended) }
+            if ended && b.acknowledge { b.command(mut d, HINT_DONE) }
+        }
+    }
+}
+
+/// Takes back the pages the guest put in the balloon.
+priv fn inflate(mut q: vmm.virtio.Queue) -> bool needs { vmm.Ram, vmm.Reclaim } fails { vmm.virtio.Broken } {
+    for _ in 0..q.size {
+        let .Some(chain) = q.pop()? else { return true }
+        // A longer list than the driver may send is returned unread.
+        if chain.readable_len() <= MAX_PAGES * 4 {
+            let pages = try vmm.virtio.gather(chain.readable, MAX_PAGES * 4)
+            if pages is .Ok(list) { discard_pages(list) }
+        }
+        q.push(chain.head, 0)?
+    }
+    true
+}
+
+/// Discards the pages a list of little-endian page numbers names, joining
+/// neighbours so that each call to the host frees as much as it can.
+priv fn discard_pages(list: [u8]) needs { vmm.Reclaim } {
+    let pages: Vec<u32> = [std.bytes.load_u32_le(list, i * 4) for i in 0..list.len() / 4]
+    pages.sort()
+    let first: u64 = 0
+    for i in 0..pages.len() {
+        let page = pages[i].to_u64()
+        let is_last = i + 1 == pages.len()
+        if is_last || pages[i + 1].to_u64() > page + 1 {
+            let start = pages[first].to_u64()
+            // The guest's own mistake if it names memory it doesn't have.
+            let _ = try vmm.Reclaim.discard(start << PAGE_SHIFT, (page + 1 - start) << PAGE_SHIFT)
+            first = i + 1
+        }
+    }
+}
+
+/// Lets the guest take pages back: it just uses them again.
+priv fn deflate(mut q: vmm.virtio.Queue) -> bool needs { vmm.Ram } fails { vmm.virtio.Broken } {
+    for _ in 0..q.size {
+        let .Some(chain) = q.pop()? else { return true }
+        q.push(chain.head, 0)?
+    }
+    true
+}
+
+/// Discards the free ranges the guest reports, which are the buffers themselves.
+priv fn report(mut q: vmm.virtio.Queue) -> bool needs { vmm.Ram, vmm.Reclaim } fails { vmm.virtio.Broken } {
+    for _ in 0..q.size {
+        let .Some(chain) = q.pop()? else { return true }
+        discard_buffers(chain.writable)
+        q.push(chain.head, 0)?
+    }
+    true
+}
+
+priv fn discard_buffers(buffers: [vmm.virtio.Segment]) needs { vmm.Reclaim } {
+    for s in buffers { let _ = try vmm.Reclaim.discard(s.at, s.len.to_u64()) }
+}
+
+/// Reads statistics the guest sent and keeps the buffer. Returning it, which
+/// `due` asks for, is how the device requests an update.
+priv fn Balloon.collect(mut b: Balloon, mut q: vmm.virtio.Queue, due: bool) -> bool needs { vmm.Ram } fails { vmm.virtio.Broken } {
+    if due { b.give_back(mut q)? }
+    for _ in 0..q.size {
+        let .Some(chain) = q.pop()? else { return true }
+        // The driver should send one buffer at a time. Keep only the newest.
+        b.give_back(mut q)?
+        b.held = .Some(chain.head)
+        if chain.readable_len() > MAX_STATS * STAT_SIZE { continue }
+        if (try vmm.virtio.gather(chain.readable, MAX_STATS * STAT_SIZE)) is .Ok(report) {
+            for i in 0..report.len() / STAT_SIZE {
+                b.stats.record(std.bytes.load_u16_le(report, i * STAT_SIZE), std.bytes.load_u64_le(report, i * STAT_SIZE + 2))
+            }
+        }
+    }
+    true
+}
+
+priv fn Balloon.give_back(mut b: Balloon, mut q: vmm.virtio.Queue) needs { vmm.Ram } fails { vmm.virtio.Broken } {
+    if b.held is .Some(head) { q.push(head, 0)? }
+    b.held = .None
+}
+
+/// Follows a hinting run. The guest names the run in a 4-byte buffer the device
+/// reads, then queues free ranges as buffers the device writes.
+priv fn Balloon.hint(mut b: Balloon, mut q: vmm.virtio.Queue, mut ended: bool) -> bool needs { vmm.Ram, vmm.Reclaim } fails { vmm.virtio.Broken } {
+    for _ in 0..q.size {
+        let .Some(chain) = q.pop()? else { return true }
+        if chain.readable_len() == 4 && (try vmm.virtio.gather(chain.readable, 4)) is .Ok(word) {
+            let command = std.bytes.load_u32_le(word, 0)
+            b.hinting.guest_cmd = .Some(command)
+            ended = command <= HINT_DONE
+        }
+        // Ranges from an earlier run may be in use again by now.
+        let current = b.hinting.host_cmd
+        if current > HINT_DONE && b.hinting.guest_cmd is .Some(run) && run == current { discard_buffers(chain.writable) }
+        q.push(chain.head, 0)?
+    }
+    true
+}
+
+/// Tells the guest a new hinting command through configuration space.
+priv fn Balloon.command(mut b: Balloon, mut d: vmm.virtio.Device, command: u32) needs { vmm.Irq } {
+    b.hinting.host_cmd = command
+    d.set_config(b.space())
+}
+
+/// The options, with the current target size.
+pub fn Balloon.config(b: Balloon) -> Config { Config { amount_mib: b.target / MIB_TO_PAGES, ..b.options.clone() } }
+
+/// Asks the guest to grow or shrink the balloon to `amount_mib`.
+pub fn Balloon.resize(mut b: Balloon, mut d: vmm.virtio.Device, amount_mib: u32, memory_mib: u64) needs { vmm.Irq } fails { Error } {
+    if !d.is_active() { fail Error.NotActive }
+    if amount_mib.to_u64() > memory_mib { fail Error.TooLarge { amount_mib } }
+    b.target = amount_mib * MIB_TO_PAGES
+    d.set_config(b.space())
+}
+
+/// Seconds between statistics updates; zero if they are off.
+pub fn Balloon.interval(b: Balloon) -> u16 { b.options.stats_polling_interval_s }
+
+/// Changes the time between statistics updates and asks for one now.
+pub fn Balloon.set_interval(mut b: Balloon, mut d: vmm.virtio.Device, seconds: u16) needs { vmm.Ram, vmm.Irq } fails { Error } {
+    let now = b.interval()
+    if now == seconds { return }
+    if now == 0 || seconds == 0 { fail Error.StatsStateChange }
+    b.options.stats_polling_interval_s = seconds
+    b.refresh(mut d)
+}
+
+/// Asks the guest for fresh statistics, if it is waiting for that.
+pub fn Balloon.refresh(mut b: Balloon, mut d: vmm.virtio.Device) needs { vmm.Ram, vmm.Irq } {
+    if (try b.jobs.index_of(.Stats)) is .Ok(queue) { d.serve(queue) { mut q => try b.collect(mut q, true) } }
+}
+
+pub fn Balloon.statistics(b: Balloon) -> Stats fails { Error } {
+    if b.interval() == 0 { fail Error.StatsDisabled }
+    Stats {
+        target_pages: b.target
+        actual_pages: b.actual
+        target_mib: b.target / MIB_TO_PAGES
+        actual_mib: b.actual / MIB_TO_PAGES
+        ..b.stats.clone()
+    }
+}
+
+/// Starts a hinting run: the guest reports every free range it can find. With
+/// `acknowledge`, it may use them again as soon as it has reported them all.
+pub fn Balloon.start_hinting(mut b: Balloon, mut d: vmm.virtio.Device, acknowledge: bool) needs { vmm.Irq } fails { Error } {
+    b.need_hinting(d)?
+    b.last_run = std.num.max(b.last_run.wrapping_add(1), HINT_DONE + 1)
+    b.acknowledge = acknowledge
+    b.command(mut d, b.last_run)
+}
+
+/// Ends a run, letting the guest use the ranges it reported.
+pub fn Balloon.stop_hinting(mut b: Balloon, mut d: vmm.virtio.Device) needs { vmm.Irq } fails { Error } {
+    b.need_hinting(d)?
+    b.command(mut d, HINT_DONE)
+}
+
+pub fn Balloon.hinting_status(b: Balloon) -> HintingStatus fails { Error } {
+    if !b.options.free_page_hinting { fail Error.HintingDisabled }
+    b.hinting
+}
+
+priv fn Balloon.need_hinting(b: Balloon, d: vmm.virtio.Device) fails { Error } {
+    if !b.options.free_page_hinting { fail Error.HintingDisabled }
+    if !d.is_active() { fail Error.NotActive }
+}

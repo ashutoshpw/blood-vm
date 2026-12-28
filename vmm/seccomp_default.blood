@@ -1,0 +1,158 @@
+/// The built-in filters: every system call BloodVM makes once a guest runs, and
+/// nothing else. `tests/seccomp.sh` shows what a change needs added here.
+namespace vmm.seccomp
+
+/// Calls any thread may make: memory, locks, clocks, pipes, and dying. Opening
+/// files isn't one, so a failed check says where it is but has no backtrace.
+priv const COMMON: [str; 17] = [
+    "read", "write", "writev", "futex", "clock_gettime", "sched_yield", "munmap", "mremap", "brk", "gettid",
+    "sigaltstack", "rt_sigprocmask", "rt_sigreturn", "restart_syscall", "getrandom", "exit", "exit_group"
+]
+
+/// Moving guest data to disks, taps and vsock streams. Any thread may serve a
+/// device, so every thread has these.
+priv const DEVICE_IO: [str; 4] = ["preadv", "pwritev", "readv", "fsync"]
+
+// Argument values from the Linux UAPI headers.
+const PROT_EXEC: u64 = 4
+const MAP_PRIVATE_ANONYMOUS: u64 = 0x22
+const MADV_DONTNEED: u64 = 4
+const MADV_POPULATE_WRITE: u64 = 23
+const SIGABRT: u64 = 6
+/// The signal `host.kvm` kicks a vCPU with.
+const SIGUSR1: u64 = 10
+
+const O_CREAT: u64 = 0x40
+const O_ACCMODE: u64 = 3
+const O_WRONLY: u64 = 1
+const F_SETFD: u64 = 2
+const F_GETFL: u64 = 3
+const F_SETFL: u64 = 4
+const AF_UNIX: u64 = 1
+const TUNSETOFFLOAD: u64 = 0x4004_54d0
+
+/// `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`.
+const PUNCH_HOLE: u64 = 3
+
+/// Gives the terminal back at the end.
+const TCSETS: u64 = 0x5402
+
+const KVM_RUN: u64 = 0xae80
+/// For memory hotplug.
+const KVM_SET_USER_MEMORY_REGION: u64 = 0x4020_ae46
+const KVM_IRQ_LINE: u64 = 0x4008_ae61
+const KVM_SET_ONE_REG: u64 = 0x4010_aeac
+// For snapshots: on both, only on arm64, only on x86-64.
+const KVM_GET_DIRTY_LOG: u64 = 0x4010_ae42
+const KVM_GET_DEVICE_ATTR: u64 = 0x4018_aee2
+const KVM_GET_REG_LIST: u64 = 0xc008_aeb0
+const KVM_GET_ONE_REG: u64 = 0x4010_aeab
+const KVM_GET_MP_STATE: u64 = 0x8004_ae98
+const KVM_SET_MP_STATE: u64 = 0x4004_ae99
+const KVM_GET_VCPU_EVENTS: u64 = 0x8040_ae9f
+const KVM_SET_VCPU_EVENTS: u64 = 0x4040_aea0
+const KVM_GET_IRQCHIP: u64 = 0xc208_ae62
+const KVM_GET_PIT2: u64 = 0x8070_ae9f
+/// What a vCPU thread saves and restores its vCPU with on x86-64. The names are
+/// in `host.kvm`.
+const KVM_X86_VCPU: [u64; 26] = [
+    0xc004_ae02, // GET_MSR_INDEX_LIST
+    0x4030_ae7b, 0x8030_ae7c, // SET_CLOCK, GET_CLOCK
+    0x8090_ae81, // GET_REGS
+    0xc008_ae88, 0x4008_ae89, // GET_MSRS, SET_MSRS
+    0x8400_ae8e, 0x4400_ae8f, // GET_LAPIC, SET_LAPIC
+    0x4008_ae90, 0xc008_ae91, // SET_CPUID2, GET_CPUID2
+    0x8080_aea1, 0x4080_aea2, // GET_DEBUGREGS, SET_DEBUGREGS
+    0xaea2, 0xaea3, // SET_TSC_KHZ, GET_TSC_KHZ
+    0x9000_aea4, 0x5000_aea5, 0x9000_aecf, // GET_XSAVE, SET_XSAVE, GET_XSAVE2
+    0x8188_aea6, 0x4188_aea7, // GET_XCRS, SET_XCRS
+    0xaead, // KVMCLOCK_CTRL
+    0x4010_aeab, 0x4010_aeac, // GET_ONE_REG, SET_ONE_REG
+    0x8004_ae98, 0x4004_ae99, // GET_MP_STATE, SET_MP_STATE
+    0x8040_ae9f, 0x4040_aea0, // GET_VCPU_EVENTS, SET_VCPU_EVENTS
+]
+const KVM_SET_REGS: u64 = 0x4090_ae82
+const KVM_GET_SREGS: u64 = 0x8138_ae83
+const KVM_SET_SREGS: u64 = 0x4138_ae84
+
+/// The main thread waits for events and types on the guest's console.
+pub fn vmm_filter(arch: Arch) -> Filter {
+    let f = allowing(arch)
+    f.allow_values("ioctl", 1, [KVM_IRQ_LINE, TUNSETOFFLOAD, KVM_SET_USER_MEMORY_REGION, TCSETS])
+    for name in DEVICE_IO { f.allow(name) }
+    f.allow_sockets(arch)
+    // `PATCH /drives` opens the new image and measures it; it creates no file.
+    f.allow_open(arch, O_CREAT, 0)
+    f.allow_snapshots(arch)
+    for name in ["fstat", "lseek"] { f.allow(name) }
+    // Interrupts a vCPU; at shutdown the vCPU threads are joined.
+    f.allow_values("tkill", 1, [SIGUSR1, SIGABRT])
+    f
+}
+
+/// `PUT /snapshot/create` and `prepare` read the VM and create files, which they only write.
+priv fn Filter.allow_snapshots(mut f: Filter, arch: Arch) {
+    let state: Vec<u64> = if arch == .X86_64 { [KVM_GET_IRQCHIP, KVM_GET_PIT2] } else { [KVM_GET_DEVICE_ATTR] }
+    f.allow_values("ioctl", 1, [KVM_GET_DIRTY_LOG])
+    f.allow_values("ioctl", 1, state)
+    f.allow_open(arch, O_CREAT | O_ACCMODE, O_CREAT | O_WRONLY)
+    for name in ["ftruncate", "sync_file_range", "mincore", "sysinfo", "pread64"] { f.allow(name) }
+    f.allow_values("fallocate", 1, [PUNCH_HOLE])
+}
+
+/// Allows opening files if the bits `mask` of the flags are `val`.
+priv fn Filter.allow_open(mut f: Filter, arch: Arch, mask: u64, val: u64) {
+    f.filter.push(Rule { syscall: "openat", args: .Some([Condition { index: 2, width: .Dword, op: .MaskedEq(mask), val }]) })
+    // musl uses the older call where there is one.
+    if arch == .X86_64 { f.filter.push(Rule { syscall: "open", args: .Some([Condition { index: 1, width: .Dword, op: .MaskedEq(mask), val }]) }) }
+}
+
+/// A vCPU thread runs the guest and serves the devices it touches.
+pub fn vcpu_filter(arch: Arch) -> Filter {
+    // Everything here happens on each guest exit, so it goes first.
+    let f = Filter { default_action: .Trap, filter_action: .Allow, filter: [] }
+    f.allow_values("ioctl", 1, [KVM_RUN, KVM_IRQ_LINE])
+    let start: Vec<u64> = if arch == .X86_64 { [KVM_SET_REGS, KVM_GET_SREGS, KVM_SET_SREGS] } else { [KVM_SET_ONE_REG] }
+    f.allow_values("ioctl", 1, start)
+    if arch == .X86_64 { f.allow_values("ioctl", 1, KVM_X86_VCPU) } else { f.allow_values("ioctl", 1, [KVM_GET_REG_LIST, KVM_GET_ONE_REG, KVM_GET_MP_STATE, KVM_SET_MP_STATE, KVM_GET_VCPU_EVENTS, KVM_SET_VCPU_EVENTS]) }
+    f.allow_values("ioctl", 1, [TUNSETOFFLOAD, KVM_SET_USER_MEMORY_REGION])
+    for name in DEVICE_IO { f.allow(name) }
+    f.filter.append_move(move allowing(arch).filter)
+    f.allow_sockets(arch)
+    f.allow_values("tkill", 1, [SIGABRT])
+    // For the working set of a snapshot.
+    f.allow_values("madvise", 2, [MADV_POPULATE_WRITE])
+    f
+}
+
+/// What every thread needs. A forbidden call raises SIGSYS, which reports it.
+priv fn allowing(arch: Arch) -> Filter {
+    let f = Filter { default_action: .Trap, filter_action: .Allow, filter: [] }
+    for name in COMMON { f.allow(name) }
+    f.allow(if arch == .X86_64 { "poll" } else { "ppoll" })
+    f.allow_values("madvise", 2, [MADV_DONTNEED])
+    f.allow_values("rt_sigaction", 0, [SIGABRT])
+    // Fresh memory only: no files, nothing executable.
+    let flags = Condition { index: 3, width: .Dword, op: .Eq, val: MAP_PRIVATE_ANONYMOUS }
+    let access = Condition { index: 2, width: .Dword, op: .MaskedEq(PROT_EXEC), val: 0 }
+    f.filter.push(Rule { syscall: "mprotect", args: .Some([access]) })
+    f.filter.push(Rule { syscall: "mmap", args: .Some([flags, access]) })
+    f
+}
+
+/// What vsock needs to accept and make connections: Unix sockets and nothing else.
+priv fn Filter.allow_sockets(mut f: Filter, arch: Arch) {
+    f.allow_values("socket", 0, [AF_UNIX])
+    f.allow_values("fcntl", 1, [F_SETFD, F_GETFL, F_SETFL])
+    for name in ["connect", "accept4", "close", "epoll_ctl", "epoll_pwait", "uname", "getpid"] { f.allow(name) }
+    if arch == .X86_64 { f.allow("epoll_wait") }
+}
+
+priv fn Filter.allow(mut f: Filter, name: str) { f.filter.push(Rule { syscall: name.clone() }) }
+
+/// Allows `name` if its argument `index`, a 32-bit one, is one of `values`.
+priv fn Filter.allow_values(mut f: Filter, name: str, index: u8, values: [u64]) {
+    for val in values {
+        f.filter.push(Rule { syscall: name.clone(), args: .Some([Condition { index, width: .Dword, op: .Eq, val }]) })
+    }
+}

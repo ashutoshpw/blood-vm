@@ -1,0 +1,382 @@
+/// Turns HTTP requests into the actions they ask for.
+namespace vmm.api
+
+pub enum Action {
+    GetInfo
+    GetVersion
+    GetMachine
+    GetConfig
+    SetMachine { update: vmm.config.MachineUpdate }
+    PatchMachine { update: vmm.config.MachineUpdate }
+    SetBootSource { source: vmm.config.BootSource }
+    SetDrive { drive: vmm.config.Drive }
+    PatchDrive { id: str, path: Option<str>, limited: bool }
+    SetNetwork { interface: vmm.config.NetworkInterface }
+    PatchNetwork { update: NetworkUpdate }
+    SetEntropy { entropy: vmm.config.Entropy }
+    SetLogger { logger: vmm.config.Logger }
+    SetMetrics { metrics: vmm.config.Metrics }
+    SetSerial { serial: vmm.config.Serial }
+    Start
+    FlushMetrics
+    SendCtrlAltDel
+    Pause
+    Resume
+    SetVsock { vsock: Vsock }
+    GetBalloon
+    SetBalloon { balloon: vmm.balloon.Config }
+    ResizeBalloon { size: BalloonSize }
+    GetBalloonStatistics
+    SetBalloonInterval { interval: BalloonInterval }
+    GetHinting
+    StartHinting { start: HintingStart }
+    StopHinting
+    SetPmem { pmem: vmm.pmem.Config }
+    PatchPmem { update: PmemUpdate }
+    SetMmdsConfig { config: vmm.mmds.Config }
+    GetMmds
+    PutMmds { data: std.json.Value }
+    PatchMmds { data: std.json.Value }
+    GetMemoryHotplug
+    SetMemoryHotplug { hotplug: vmm.hotplug.Config }
+    ResizeMemory { size: MemorySize }
+    CreateSnapshot { create: CreateSnapshot }
+    PrepareSnapshot { prepare: PrepareSnapshot }
+    LoadSnapshot { load: LoadSnapshot }
+    SaveWorkingSet { path: str }
+    /// `json` is a custom CPU template.
+    SetCpuConfig { json: str }
+    Unplug { kind: Hotpluggable, id: str, force: bool }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NetworkUpdate {
+    pub iface_id: str
+    pub rx_rate_limiter: Option<vmm.config.RateLimiter> = .None
+    pub tx_rate_limiter: Option<vmm.config.RateLimiter> = .None
+}
+
+/// An action, and what the client should stop using to ask for it.
+pub struct Call { pub action: Action, pub deprecated: Option<str> = .None }
+
+/// When an action makes sense.
+@derive(Copy, Eq, Show)
+pub enum Phase { Always, BeforeStart, AfterStart }
+
+pub fn Action.phase(a: Action) -> Phase {
+    match a {
+        .GetInfo | .GetVersion | .GetMachine | .GetConfig | .GetBalloon => .Always
+        .GetMmds | .PutMmds { .. } | .PatchMmds { .. } => .Always
+        // Adding one of these to a running VM is hotplug.
+        .SetDrive { .. } | .SetNetwork { .. } | .SetPmem { .. } => .Always
+        .SetMachine { .. } | .PatchMachine { .. } | .SetBootSource { .. } | .SetEntropy { .. } | .SetLogger { .. } => .BeforeStart
+        .SetMetrics { .. } | .SetSerial { .. } | .SetVsock { .. } | .SetBalloon { .. } | .SetMmdsConfig { .. } => .BeforeStart
+        .SetMemoryHotplug { .. } | .SetCpuConfig { .. } | .LoadSnapshot { .. } | .Start => .BeforeStart
+        _ => .AfterStart
+    }
+}
+
+/// Whether the action, before the start, changes the VM that will be built.
+pub fn Action.shapes_vm(a: Action) -> bool {
+    match a {
+        .SetMachine { .. } | .PatchMachine { .. } | .SetBootSource { .. } | .SetDrive { .. } | .SetNetwork { .. } | .SetPmem { .. } => true
+        .SetEntropy { .. } | .SetSerial { .. } | .SetVsock { .. } | .SetBalloon { .. } | .SetMemoryHotplug { .. } | .SetCpuConfig { .. } => true
+        .SetMmdsConfig { .. } => true
+        _ => false
+    }
+}
+
+/// Refuses an action that comes too early or too late.
+pub fn Action.check_phase(a: Action, started: bool) fails { Refused } {
+    match a.phase() {
+        .BeforeStart if started => fail Refused { why: "The requested operation is not supported after starting the microVM." }
+        .AfterStart if !started => fail Refused { why: "The requested operation is not supported before starting the microVM." }
+        _ => {}
+    }
+}
+
+/// Reads the action `r` asks for.
+pub fn route(r: Request) -> Call fails { Refused } {
+    let parts = r.parts()
+    let top = parts[0]
+    let id = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let body = r.body
+    if r.method != .Delete && r.method != .Get && body.is_empty() && !(r.method == .Patch && top == "balloon" && id == "hinting") {
+        fail Refused { why: "Empty ${if r.method == .Put { "PUT" } else { "PATCH" }} request." }
+    }
+    if r.method == .Get && !body.is_empty() { fail Refused { why: "GET request cannot have a body." } }
+    let deprecated: Option<str> = .None
+    let action: Action = match r.method {
+        .Get => match top {
+            "" => .GetInfo
+            "version" => .GetVersion
+            "machine-config" => .GetMachine
+            "vm" if id == "config" => .GetConfig
+            "mmds" => .GetMmds
+            "hotplug" if id == "memory" => .GetMemoryHotplug
+            "balloon" => match id {
+                "" => .GetBalloon
+                "statistics" => .GetBalloonStatistics
+                "hinting" => if r.third() == "status" { .GetHinting } else { fail unrecognized("GET", "/hinting/${r.third()}") }
+                _ => fail unrecognized("GET", id)
+            }
+            _ => fail r.no_such_path(top)
+        }
+        .Put => match top {
+            "actions" => match decode<ActionBody>(body)?.action_type {
+                .InstanceStart => .Start
+                .FlushMetrics => .FlushMetrics
+                .SendCtrlAltDel => .SendCtrlAltDel
+            }
+            "machine-config" => {
+                let update = decode<vmm.config.MachineUpdate>(body)?
+                if update.vcpu_count is .None { fail missing("vcpu_count", body) }
+                if update.mem_size_mib is .None { fail missing("mem_size_mib", body) }
+                deprecated = template_warning(update, "PUT")
+                Action.SetMachine { update }
+            }
+            "boot-source" => Action.SetBootSource { source: decode<vmm.config.BootSource>(body)? }
+            "drives" => {
+                check_id(id)?
+                let drive = decode<vmm.config.Drive>(body)?
+                same_id(id, drive.drive_id)?
+                Action.SetDrive { drive }
+            }
+            "network-interfaces" => {
+                check_id(id)?
+                let interface = decode<vmm.config.NetworkInterface>(body)?
+                same_interface(id, interface.iface_id)?
+                if interface.guest_mac is .Some(mac) && (try vmm.config.parse_mac(mac)) is .Err(_) {
+                    fail Refused { why: "An error occurred when deserializing the json body of a request: The provided MAC address is invalid." }
+                }
+                Action.SetNetwork { interface }
+            }
+            "pmem" => {
+                check_id(id)?
+                let pmem = decode<vmm.pmem.Config>(body)?
+                same_id(id, pmem.id)?
+                Action.SetPmem { pmem }
+            }
+            "entropy" => Action.SetEntropy { entropy: decode<vmm.config.Entropy>(body)? }
+            "logger" => {
+                let logger = decode<vmm.config.Logger>(body)?
+                if logger.level is .Some(name) && vmm.log.Level.read(name) is .None {
+                    fail Refused { why: "An error occurred when deserializing the json body of a request: Invalid LevelFilter." }
+                }
+                Action.SetLogger { logger }
+            }
+            "metrics" => Action.SetMetrics { metrics: decode<vmm.config.Metrics>(body)? }
+            "serial" => Action.SetSerial { serial: decode<vmm.config.Serial>(body)? }
+            "vsock" => {
+                let vsock = decode<Vsock>(body)?
+                if vsock.vsock_id is .Some(_) { deprecated = .Some("PUT /vsock: vsock_id field is deprecated.") }
+                Action.SetVsock { vsock }
+            }
+            "balloon" => Action.SetBalloon { balloon: decode<vmm.balloon.Config>(body)? }
+            "mmds" => match id {
+                "" => Action.PutMmds { data: decode<std.json.Value>(body)? }
+                "config" => {
+                    let config = decode<vmm.mmds.Config>(body)?
+                    if config.version == .V1 { deprecated = .Some("PUT /mmds/config: V1 is deprecated. Use V2 instead.") }
+                    Action.SetMmdsConfig { config }
+                }
+                _ => fail unrecognized("PUT", id)
+            }
+            "hotplug" if id == "memory" => Action.SetMemoryHotplug { hotplug: decode<vmm.hotplug.Config>(body)? }
+            "snapshot" => match id {
+                "" => fail Refused { why: "Missing snapshot operation type." }
+                "create" => Action.CreateSnapshot { create: decode<CreateSnapshot>(body)? }
+                "prepare" => Action.PrepareSnapshot { prepare: decode<PrepareSnapshot>(body)? }
+                "load" => {
+                    let load = decode<LoadSnapshot>(body)?
+                    load.check_backend()?
+                    if load.mem_file_path is .Some(_) || load.enable_diff_snapshots {
+                        deprecated = .Some("PUT /snapshot/load: mem_file_path and enable_diff_snapshots fields are deprecated.")
+                    }
+                    Action.LoadSnapshot { load }
+                }
+                "working-set" => Action.SaveWorkingSet { path: decode<WorkingSetBody>(body)?.path }
+                _ => fail r.no_such_path("/snapshot/$id")
+            }
+            "cpu-config" => Action.SetCpuConfig { json: document(body)? }
+            "device-passthrough" => fail not_built("device passthrough")
+            _ => fail r.no_such_path(top)
+        }
+        .Patch => match top {
+            "machine-config" => {
+                let update = decode<vmm.config.MachineUpdate>(body)?
+                if update == (vmm.config.MachineUpdate {}) { fail Refused { why: "Empty PATCH request." } }
+                deprecated = template_warning(update, "PATCH")
+                Action.PatchMachine { update }
+            }
+            "vm" => match decode<StateBody>(body)?.state { .Paused => .Pause, .Resumed => .Resume }
+            "drives" => {
+                check_id(id)?
+                let update = decode<DriveUpdate>(body)?
+                same_id(id, update.drive_id)?
+                Action.PatchDrive { id, path: update.path_on_host, limited: update.rate_limiter is .Some(_) }
+            }
+            "network-interfaces" => {
+                check_id(id)?
+                let update = decode<NetworkUpdate>(body)?
+                same_interface(id, update.iface_id)?
+                Action.PatchNetwork { update }
+            }
+            "pmem" => {
+                check_id(id)?
+                let update = decode<PmemUpdate>(body)?
+                same_id(id, update.id)?
+                Action.PatchPmem { update }
+            }
+            "mmds" => Action.PatchMmds { data: decode<std.json.Value>(body)? }
+            "hotplug" if id == "memory" => Action.ResizeMemory { size: decode<MemorySize>(body)? }
+            "balloon" => match id {
+                "statistics" => Action.SetBalloonInterval { interval: decode<BalloonInterval>(body)? }
+                "hinting" => match r.third() {
+                    "start" => Action.StartHinting { start: if body.is_empty() { HintingStart {} } else { decode<HintingStart>(body)? } }
+                    "stop" => .StopHinting
+                    _ => fail unrecognized("PATCH", "/hinting/${r.third()}")
+                }
+                _ => Action.ResizeBalloon { size: decode<BalloonSize>(body)? }
+            }
+            _ => fail r.no_such_path(top)
+        }
+        .Delete => {
+            let kind: Hotpluggable = match top {
+                "drives" => .Drive
+                "pmem" => .Pmem
+                "network-interfaces" => .Network
+                _ => fail r.no_such_path(top)
+            }
+            check_id(id)?
+            let how = if body.is_empty() { UnplugBody {} } else { decode<UnplugBody>(body)? }
+            Action.Unplug { kind, id, force: how.force }
+        }
+    }
+    Call { action, deprecated }
+}
+
+/// The counter a request belongs to, or an empty string.
+pub fn Request.counter(r: Request) -> str {
+    let parts = r.parts()
+    let group = match r.method { .Get => "get_api_requests", .Put => "put_api_requests", .Patch => "patch_api_requests", .Delete => return "" }
+    let name = match parts[0] {
+        "" if r.method == .Get => "instance_info"
+        "version" if r.method == .Get => "vmm_version"
+        "machine-config" => "machine_cfg"
+        "mmds" => "mmds"
+        "hotplug" => "hotplug_memory"
+        _ if r.method == .Get => return ""
+        "drives" => "drive"
+        "network-interfaces" => "network"
+        "pmem" => "pmem"
+        _ if r.method == .Patch => return ""
+        "actions" => "actions"
+        "boot-source" => "boot_source"
+        "logger" => "logger"
+        "metrics" => "metrics"
+        "serial" => "serial"
+        "vsock" => "vsock"
+        "cpu-config" => "cpu_cfg"
+        _ => return ""
+    }
+    "$group.$name"
+}
+
+/// What the log says about a request. Metadata may be secret, so it stays out.
+pub fn Request.describe(r: Request) -> str {
+    let verb = match r.method { .Get => "Get", .Put => "Put", .Patch => "Patch", .Delete => "Delete" }
+    let out = "$verb request on ${std.json.encode(r.path)}"
+    let top = r.parts()[0]
+    if !r.body.is_empty() && top != "mmds" {
+        if top == "cpu-config" {
+            out.push(". To view the CPU template received by the API, configure log-level to DEBUG")
+        } else {
+            out.push(" with body ${std.json.encode(std.text.from_utf8_lossy(r.body))}")
+        }
+    }
+    out
+}
+
+/// The path between slashes. There is always a first part.
+priv fn Request.parts(r: Request) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in r.path.split("/") {
+        if !out.is_empty() || !part.is_empty() { out.push(part.clone()) }
+    }
+    if out.is_empty() { out.push("") }
+    out
+}
+
+priv fn Request.third(r: Request) -> str {
+    let parts = r.parts()
+    if parts.len() > 2 { parts[2].clone() } else { "" }
+}
+
+priv fn Request.no_such_path(r: Request, path: str) -> Refused {
+    let verb = match r.method { .Get => "GET", .Put => "PUT", .Patch => "PATCH", .Delete => "DELETE" }
+    Refused { why: "Invalid request method and/or path: $verb $path." }
+}
+
+priv fn unrecognized(verb: str, path: str) -> Refused { Refused { why: "Unrecognized $verb request path `$path`." } }
+
+priv fn check_id(id: str) fails { Refused } {
+    if id.is_empty() { fail Refused { why: "The ID cannot be empty." } }
+    for c in id.chars() {
+        if c != '_' && !std.text.is_alphanumeric(c) {
+            fail Refused { why: "API Resource IDs can only contain alphanumeric characters and underscores." }
+        }
+    }
+}
+
+priv fn same_id(path: str, body: str) fails { Refused } {
+    if path != body { fail Refused { why: "The id from the path does not match the id from the body!" } }
+}
+
+priv fn same_interface(path: str, body: str) fails { Refused } {
+    if path != body { fail Refused { why: "The id from the path [$path] does not match the id from the body [$body]!" } }
+}
+
+/// Any JSON document, unchanged.
+priv fn document(body: [u8]) -> str fails { Refused } {
+    let _ = decode<std.json.Value>(body)?
+    std.text.from_utf8_lossy(body)
+}
+
+priv fn template_warning(u: vmm.config.MachineUpdate, verb: str) -> Option<str> {
+    if u.cpu_template is .Some(_) { .Some("$verb /machine-config: cpu_template field is deprecated.") } else { .None }
+}
+
+priv fn LoadSnapshot.check_backend(l: LoadSnapshot) fails { Refused } {
+    let why = match (l.mem_backend is .Some(_), l.mem_file_path is .Some(_)) {
+        (true, true) => "too many fields: either `mem_backend` or `mem_file_path` exclusively is required."
+        (false, false) => "missing field: either `mem_backend` or `mem_file_path` is required."
+        _ => return
+    }
+    fail Refused { why: "An error occurred when deserializing the json body of a request: $why" }
+}
+
+@derive(std.Json)
+priv enum ActionType { FlushMetrics, InstanceStart, SendCtrlAltDel }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ActionBody { pub action_type: ActionType }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WorkingSetBody { pub path: str }
+@derive(std.Json)
+priv enum VmState { Paused, Resumed }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StateBody { pub state: VmState }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct UnplugBody { pub force: bool = false }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DriveUpdate {
+    pub drive_id: str
+    pub path_on_host: Option<str> = .None
+    pub rate_limiter: Option<vmm.config.RateLimiter> = .None
+}

@@ -1,0 +1,24 @@
+/// The UART in a snapshot.
+namespace vmm.serial
+
+pub fn Uart.save(u: Uart) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    for b in [u.ier, u.lcr, u.mcr, u.scratch, if u.tx_pending { 1 } else { 0 }] { w.push_u8(b) }
+    w.push_u16_le(u.divisor)
+    // What was typed but not read yet.
+    for i in 0..u.input.len() { if u.input.get(i) is .Some(b) { w.push_u8(b) } }
+    w.into_vec()
+}
+
+pub fn Uart.restore(saved: [u8]) -> Uart fails { vmm.snapshot.Bad } {
+    let r = std.bytes.Reader.new(saved)
+    if saved.len() > 7 + FIFO_SIZE { fail .Contents }
+    let .Some(u) = read(mut r) else { fail .Contents }
+    u
+}
+
+priv fn read(mut r: std.bytes.Reader) -> Option<Uart> {
+    let u = Uart { ier: r.u8()?, lcr: r.u8()?, mcr: r.u8()?, scratch: r.u8()?, tx_pending: r.bool()?, divisor: r.u16_le()? }
+    while !r.is_empty() { u.input.push_back(r.u8()?) }
+    .Some(u)
+}

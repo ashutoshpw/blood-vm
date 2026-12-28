@@ -1,0 +1,56 @@
+/// The MultiProcessor table (Intel MP specification 1.4), for kernels built
+/// without ACPI.
+namespace vmm.x86
+
+const MP_POINTER_SIZE: u64 = 16
+const MP_HEADER_SIZE: u64 = 44
+const MP_APIC_VERSION: u8 = 0x14
+
+const MP_INT: u8 = 0
+const MP_NMI: u8 = 1
+const MP_EXTINT: u8 = 3
+
+/// The pointer that Linux searches for and, right after it, the table, for
+/// guest address `at`.
+priv fn mp_table(at: u64, cpus: u64) -> Vec<u8> {
+    let io_apic = (cpus + 1).to_u8()
+    let t = std.bytes.Bytes.new()
+    for i in 0..cpus {
+        // Usable, and the first is the boot processor.
+        t.push_bytes([0, i.to_u8(), MP_APIC_VERSION, if i == 0 { 3 } else { 1 }])
+        t.push_u32_le(0x600)
+        // An FPU and a local APIC.
+        t.push_u32_le(0x201)
+        t.push_u64_le(0)
+    }
+    t.push_bytes([1, 0])
+    t.push_bytes(b"ISA   ")
+    t.push_bytes([2, io_apic, MP_APIC_VERSION, 1])
+    t.push_u32_le(IO_APIC.to_u32())
+    for line in 0..LAST_IRQ.to_u8() + 1 { t.push_bytes([3, MP_INT, 0, 0, 0, line, io_apic, line]) }
+    // Local inputs: 0 takes the legacy controller, 1 the NMI on every processor.
+    t.push_bytes([4, MP_EXTINT, 0, 0, 0, 0, 0, 0])
+    t.push_bytes([4, MP_NMI, 0, 0, 0, 0, 0xff, 1])
+    let entries = cpus + 1 + 1 + LAST_IRQ.to_u64() + 1 + 2
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"_MP_")
+    out.push_u32_le((at + MP_POINTER_SIZE).to_u32())
+    out.push_bytes([1, 4, 0, 0, 0, 0, 0, 0])
+    out.set(10, balance(out.view_of()))
+
+    let header = std.bytes.Bytes.new()
+    header.push_bytes(b"PCMP")
+    header.push_u16_le((MP_HEADER_SIZE + t.len()).to_u16())
+    header.push_bytes([4, 0])
+    header.push_bytes(b"FC      000000000000")
+    header.push_u32_le(0)
+    header.push_u16_le(0)
+    header.push_u16_le(entries.to_u16())
+    header.push_u32_le(LOCAL_APIC.to_u32())
+    header.push_u32_le(0)
+    header.push_bytes(t.view_of())
+    header.set(7, balance(header.view_of()))
+    out.push_bytes(header.view_of())
+    out.into_vec()
+}

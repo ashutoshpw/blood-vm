@@ -1,0 +1,27 @@
+/// What a vCPU asks of the machine, whichever hypervisor runs it.
+namespace vmm
+
+@derive(Copy, Eq, Show)
+pub enum Exit {
+    /// The guest loaded `size` bytes from a device; answer with the backend's `complete_read`.
+    Read { at: u64, size: u8 }
+    Write { at: u64, size: u8, value: u64 }
+    /// PSCI CPU_ON: start vCPU `cpu` at `entry` with `context` in x0. Answer
+    /// with the backend's `complete_read`.
+    StartCpu { cpu: u64, entry: u64, context: u64 }
+    /// This vCPU turned itself off (PSCI CPU_OFF).
+    StopCpu
+    Shutdown
+    Reset
+    /// Another thread asked this vCPU to come out.
+    Kicked
+}
+
+/// Raises guest interrupts and shows the reasons. Every line is edge-triggered.
+pub shareable service Irq {
+    /// Pulses shared peripheral interrupt `line`, counted from zero.
+    fn raise(line: u32) -> ()
+    /// Has loads from register `at` of the virtio device on `line` give `word`,
+    /// if the guest makes them without asking the monitor.
+    fn show(line: u32, at: u64, word: u32) -> ()
+}

@@ -1,0 +1,225 @@
+/// The ACPI tables of a microVM: how the guest finds its processors,
+/// interrupt controllers and devices.
+namespace vmm.x86
+
+// Firecracker's identity, which guests use to recognise a microVM.
+const OEM: [u8; 6] = b"FIRECK"
+const HYPERVISOR: [u8; 8] = b"FIRECKVM"
+const CREATOR: [u8; 4] = b"FCAT"
+const CREATOR_REVISION: u32 = 0x2024_0119
+
+const HEADER_SIZE: u64 = 36
+const CHECKSUM: u64 = 9
+const FADT_SIZE: u64 = 276
+
+const F_POWER_BUTTON: u32 = 1 << 4
+const F_SLEEP_BUTTON: u32 = 1 << 5
+/// No ACPI registers: the guest powers off or resets by other means.
+const F_HARDWARE_REDUCED: u32 = 1 << 20
+const NO_VGA: u16 = 1 << 2
+
+/// A device that is memory shared with the guest and a line that says it changed.
+@derive(Copy, Eq, Show)
+pub struct Notifier { pub at: u64, pub line: u32 }
+
+/// Devices that the guest can only find through ACPI.
+@derive(Copy)
+pub struct AcpiDevices {
+    /// Virtio slots in use.
+    pub virtio: u64 = 0
+    pub vmgenid: Option<Notifier> = .None
+    pub vmclock: Option<Notifier> = .None
+}
+
+/// The devices of a VM with `virtio` slots in use. The lines after theirs are
+/// the generation devices', as with Firecracker.
+pub fn AcpiDevices.after(virtio: u64) -> AcpiDevices {
+    let line = FIRST_IRQ + virtio.to_u32()
+    AcpiDevices {
+        virtio
+        vmgenid: .Some(Notifier { at: SYSTEM_END - vmm.generation.ID_SIZE, line })
+        vmclock: .Some(Notifier { at: SYSTEM_END - 2 * vmm.generation.CLOCK_SIZE, line: line + 1 })
+    }
+}
+
+/// All tables but the root pointer, as one block for address `at`, and the
+/// address of the XSDT in it.
+priv fn acpi_tables(at: u64, cpus: u64, devices: AcpiDevices) -> (Vec<u8>, u64) {
+    let out = std.bytes.Bytes.new()
+    let dsdt_at = at
+    out.push_bytes(table(b"DSDT", 2, b"FCVMDSDT", device_aml(devices)))
+    let fadt_at = at + out.len()
+    out.push_bytes(table(b"FACP", 6, b"FCVMFADT", fadt(dsdt_at)))
+    let madt_at = at + out.len()
+    out.push_bytes(table(b"APIC", 6, b"FCVMMADT", madt(cpus)))
+    let mcfg_at = at + out.len()
+    out.push_bytes(table(b"MCFG", 1, b"FCMVMCFG", mcfg()))
+    let xsdt_at = at + out.len()
+    let list = std.bytes.Bytes.new()
+    for t in [fadt_at, madt_at, mcfg_at] { list.push_u64_le(t) }
+    out.push_bytes(table(b"XSDT", 1, b"FCMVXSDT", list.view_of()))
+    (out.into_vec(), xsdt_at)
+}
+
+/// The root pointer: where a guest starts looking.
+priv fn rsdp(xsdt: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(36)
+    out.push_bytes(b"RSD PTR ")
+    out.push_byte(0)
+    out.push_bytes(OEM)
+    out.push_byte(2)
+    out.push_u32_le(0)
+    out.push_u32_le(36)
+    out.push_u64_le(xsdt)
+    out.push_u32_le(0)
+    // One checksum for the fields ACPI 1.0 knew, one for all of them.
+    out.set(8, balance(out.view_of()[0..20]))
+    out.set(32, balance(out.view_of()))
+    out.into_vec()
+}
+
+priv fn table(signature: [u8; 4], revision: u8, id: [u8; 8], body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEADER_SIZE + body.len())
+    out.push_bytes(signature)
+    out.push_u32_le((HEADER_SIZE + body.len()).to_u32())
+    out.push_byte(revision)
+    out.push_byte(0)
+    out.push_bytes(OEM)
+    out.push_bytes(id)
+    out.push_u32_le(0)
+    out.push_bytes(CREATOR)
+    out.push_u32_le(CREATOR_REVISION)
+    out.push_bytes(body)
+    out.set(CHECKSUM, balance(out.view_of()))
+    out.into_vec()
+}
+
+/// The byte that makes `data` add up to zero.
+priv fn balance(data: [u8]) -> u8 {
+    let sum: u8 = 0
+    for b in data { sum = sum.wrapping_add(b) }
+    0u8.wrapping_sub(sum)
+}
+
+/// Offsets here are from the start of the table, as the specification gives them.
+priv fn fadt(dsdt: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(FADT_SIZE - HEADER_SIZE)
+    out.put_u16_le(109 - HEADER_SIZE, NO_VGA)
+    out.put_u32_le(112 - HEADER_SIZE, F_HARDWARE_REDUCED | F_POWER_BUTTON | F_SLEEP_BUTTON)
+    // The minor version of ACPI 6.5.
+    out.set(131 - HEADER_SIZE, 5)
+    out.put_u64_le(140 - HEADER_SIZE, dsdt)
+    out.copy_from_slice(268 - HEADER_SIZE, HYPERVISOR, 0, 8)
+    out.into_vec()
+}
+
+priv fn madt(cpus: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(LOCAL_APIC.to_u32())
+    out.push_u32_le(0)
+    // I/O APIC 0 serves the lines from 0.
+    out.push_bytes([1, 12, 0, 0])
+    out.push_u32_le(IO_APIC.to_u32())
+    out.push_u32_le(0)
+    for i in 0..cpus {
+        // An enabled processor whose APIC ID is its number.
+        out.push_bytes([0, 8, i.to_u8(), i.to_u8()])
+        out.push_u32_le(1)
+    }
+    out.into_vec()
+}
+
+/// Where PCI configuration space would be: Firecracker describes it even
+/// without PCI devices.
+priv fn mcfg() -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(24)
+    out.put_u64_le(8, PCI_CONFIG)
+    out.into_vec()
+}
+
+priv fn device_aml(d: AcpiDevices) -> Vec<u8> {
+    let a = Aml.new()
+    // In slot order, so the first disk becomes /dev/vda.
+    for i in 0..d.virtio {
+        a.device("V${i / 100}${i / 10 % 10}${i % 10}") { mut a =>
+            a.name("_HID")
+            a.text("LNRO0005")
+            a.name("_UID")
+            a.dword(i.to_u32())
+            a.name("_CCA")
+            a.one()
+            a.resources() { mut a =>
+                a.registers((VIRTIO_START + i * vmm.layout.MMIO_SLOT).to_u32(), vmm.layout.MMIO_SLOT.to_u32())
+                a.interrupt(FIRST_IRQ + i.to_u32())
+            }
+        }
+    }
+    if d.vmgenid is .Some(g) { vmgenid(mut a, g.at) }
+    if d.vmclock is .Some(c) { vmclock(mut a, c.at) }
+    if d.vmgenid is .Some(_) || d.vmclock is .Some(_) { events(mut a, d) }
+    a.device("_SB_.COM1") { mut a =>
+        a.name("_HID")
+        a.eisa_id("PNP0501")
+        a.name("_UID")
+        a.byte(0)
+        a.name("_DDN")
+        a.text("COM1")
+        a.resources() { mut a =>
+            a.interrupt(COM1_IRQ)
+            a.ports(COM1.to_u16(), 8)
+        }
+    }
+    a.device("_SB_.PS2_") { mut a =>
+        a.name("_HID")
+        a.eisa_id("PNP0303")
+        a.method("_STA", 0, false) { mut a => a.return_byte(0x0f) }
+        a.resources() { mut a =>
+            a.ports(KEYBOARD.to_u16(), 1)
+            a.ports(KEYBOARD.to_u16() + 4, 1)
+            a.interrupt(KEYBOARD_IRQ)
+        }
+    }
+    a.finish()
+}
+
+priv fn vmgenid(mut a: Aml, at: u64) {
+    a.device("_SB_.VGEN") { mut a =>
+        a.name("_HID")
+        a.text("VMGENCTR")
+        a.name("_CID")
+        a.text("VM_Gen_Counter")
+        a.name("_DDN")
+        a.text("VM_Gen_Counter")
+        a.name("ADDR")
+        a.dword_pair((at & 0xffff_ffff).to_u32(), (at >> 32).to_u32())
+    }
+}
+
+priv fn vmclock(mut a: Aml, at: u64) {
+    a.device("_SB_.VCLK") { mut a =>
+        a.name("_HID")
+        a.text("AMZNC10C")
+        a.name("_CID")
+        a.text("VMCLOCK")
+        a.name("_DDN")
+        a.text("VMCLOCK")
+        a.method("_STA", 0, false) { mut a => a.return_byte(0x0f) }
+        a.resources() { mut a => a.memory(at, 0x1000) }
+    }
+}
+
+/// The Generic Event Device, which turns a line into a notification.
+priv fn events(mut a: Aml, d: AcpiDevices) {
+    a.device("_SB_.GED_") { mut a =>
+        a.name("_HID")
+        a.text("ACPI0013")
+        a.resources() { mut a =>
+            if d.vmgenid is .Some(g) { a.interrupt(g.line) }
+            if d.vmclock is .Some(c) { a.interrupt(c.line) }
+        }
+        a.method("_EVT", 1, true) { mut a =>
+            if d.vmgenid is .Some(g) { a.notify_on(g.line, "\\_SB_.VGEN") }
+            if d.vmclock is .Some(c) { a.notify_on(c.line, "\\_SB_.VCLK") }
+        }
+    }
+}

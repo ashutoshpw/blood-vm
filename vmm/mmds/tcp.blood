@@ -1,0 +1,334 @@
+/// One TCP connection with a client in the guest (RFC 9293), carrying HTTP
+/// requests in and responses out.
+///
+/// The peer is on the same machine, behind a queue that neither loses nor
+/// reorders frames. So there is no congestion control, out-of-order data is
+/// dropped, and one duplicate ACK is enough to send again.
+namespace vmm.mmds
+
+const FIN: u8 = 0x01
+const SYN: u8 = 0x02
+const RST: u8 = 0x04
+const ACK: u8 = 0x10
+/// Flags that concern connection state. The rest are hints we don't use.
+const STATE_FLAGS: u8 = FIN | SYN | RST | ACK
+
+const TCP_HEADER: u64 = 20
+const MSS_DEFAULT: u16 = 536
+const MSS_MIN: u16 = 100
+/// The largest payload an IPv4 packet has room for.
+const MSS_MAX: u16 = 65495
+
+/// The most bytes a client may have waiting. It bounds host memory, and with it
+/// the size of a request: one that fills the buffer is refused.
+const INBOX_SIZE: u64 = 2500
+/// The window a reset advertises; its value means nothing.
+const RESET_WINDOW: u16 = 10000
+const RETRY_NS: u64 = 300_000_000
+const RETRIES: u32 = 15
+/// How long a client must be silent before a new one may take its place.
+const IDLE_NS: u64 = 10_000_000_000
+
+/// Whether sequence number `a` comes after `b`, on a circle of 2^32.
+priv fn after(a: u32, b: u32) -> bool {
+    let gap = a.wrapping_sub(b)
+    gap != 0 && gap < 0x8000_0000
+}
+
+/// A segment from the guest.
+@derive(Copy)
+pub struct Segment {
+    pub source: u16
+    pub target: u16
+    pub seq: u32
+    pub ack: u32
+    pub flags: u8
+    pub window: u16
+    /// 0 if the option holds a value no sane peer would send.
+    pub mss: u16
+    pub payload: [u8]
+}
+
+pub fn Segment.parse(bytes: [u8]) -> Option<Segment> from { bytes } {
+    if bytes.len() < TCP_HEADER { return .None }
+    let header = (bytes[12] >> 4).to_u64() * 4
+    if header < TCP_HEADER || header > bytes.len() { return .None }
+    .Some(Segment {
+        source: std.bytes.load_u16_be(bytes, 0)
+        target: std.bytes.load_u16_be(bytes, 2)
+        seq: std.bytes.load_u32_be(bytes, 4)
+        ack: std.bytes.load_u32_be(bytes, 8)
+        flags: bytes[13] & STATE_FLAGS
+        window: std.bytes.load_u16_be(bytes, 14)
+        mss: mss_option(bytes[TCP_HEADER..header])
+        payload: bytes[header..]
+    })
+}
+
+pub fn Segment.has(s: Segment, flag: u8) -> bool { s.flags & flag != 0 }
+
+/// Whether `s` asks for a connection we could make.
+pub fn Segment.opens(s: Segment) -> bool { s.flags == SYN && s.payload.is_empty() && s.mss != 0 }
+
+priv fn mss_option(options: [u8]) -> u16 {
+    let at: u64 = 0
+    while at + 4 <= options.len() && options[at] != 0 {
+        let size = options[at + 1].to_u64()
+        if options[at] == 1 {
+            at += 1
+        } else if options[at] == 2 {
+            let mss = std.bytes.load_u16_be(options, at + 2)
+            return if mss < MSS_MIN || mss > MSS_MAX { 0 } else { mss }
+        } else if size < 2 {
+            return 0
+        } else {
+            at += size
+        }
+    }
+    MSS_DEFAULT
+}
+
+/// A segment to send. Its payload is bytes `from..to` of the response.
+@derive(Copy)
+pub struct Outgoing {
+    pub flags: u8
+    pub seq: u32
+    pub ack: u32 = 0
+    pub window: u16 = RESET_WINDOW
+    /// 0 for no option.
+    pub mss: u16 = 0
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
+
+/// The reset that answers `s` when no connection wants it (RFC 9293, 3.5.2).
+priv fn refusal(s: Segment) -> Outgoing {
+    if s.has(ACK) { return Outgoing { flags: RST, seq: s.ack } }
+    let taken = s.payload.len().to_u32() + (if s.has(SYN) { 1 } else { 0 }) + (if s.has(FIN) { 1 } else { 0 })
+    Outgoing { flags: RST | ACK, seq: 0, ack: s.seq.wrapping_add(taken) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// We owe the client a SYN-ACK.
+    Answering
+    /// We wait for the client to acknowledge it.
+    Answered
+    Open
+    Dead
+}
+
+pub struct Connection {
+    pub address: u32
+    pub port: u16
+    priv mss: u16
+    priv phase: Phase = .Answering
+    /// The next byte we expect from the client.
+    priv expected: u32
+    /// The oldest byte the client hasn't acknowledged.
+    priv acked: u32
+    /// The next byte we'll send for the first time.
+    priv next: u32
+    /// The first byte past the client's receive window.
+    priv edge: u32
+    /// Received bytes that aren't a whole request yet, or wait for their turn.
+    priv inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The response under way. Its first byte has sequence number `start`.
+    pub outbox: Vec<u8> = []
+    priv start: u32
+    priv owes_ack: bool = false
+    priv resend: bool = false
+    /// The client sent something that isn't HTTP. We ignore what else it sends
+    /// and hang up once it has our answer.
+    priv rejected: bool = false
+    /// The client's FIN arrived.
+    priv peer_closed: bool = false
+    /// We have nothing more to send, so a FIN is due unless `fin_sent`.
+    priv closing: bool = false
+    priv fin_sent: bool = false
+    /// When the oldest unacknowledged byte was last sent.
+    priv sent_at: u64
+    priv retries: u32 = 0
+    priv heard_at: u64
+}
+
+/// Accepts the connection that `syn` asks for.
+pub fn Connection.new(address: u32, syn: Segment, now: u64) -> Connection {
+    // A clock-driven initial number keeps old duplicates out (RFC 9293, 3.4.1).
+    let initial = (now / 4000 & 0xffff_ffff).to_u32()
+    let next = initial.wrapping_add(1)
+    Connection {
+        address, port: syn.source, mss: syn.mss
+        expected: syn.seq.wrapping_add(1)
+        acked: initial, next, start: next
+        edge: next.wrapping_add(syn.window.to_u32())
+        sent_at: now, heard_at: now
+    }
+}
+
+/// Whether nothing is left to say on either side.
+pub fn Connection.is_done(c: Connection) -> bool {
+    c.phase is .Dead || c.peer_closed && c.fin_sent && c.acked == c.next
+}
+
+pub fn Connection.is_idle(c: Connection, now: u64) -> bool { now > c.heard_at + IDLE_NS }
+
+/// Ends the connection and returns the segment that says so.
+pub fn Connection.reset(mut c: Connection) -> Outgoing {
+    let open = c.phase is .Open
+    c.phase = .Dead
+    if open { Outgoing { flags: RST, seq: c.next } } else { Outgoing { flags: RST | ACK, seq: 0, ack: c.expected } }
+}
+
+/// The room left for the client's bytes.
+priv fn Connection.window(c: Connection) -> u64 { INBOX_SIZE - c.inbox.len() }
+
+/// Handles a segment. Returns a reset if it ended the connection that way.
+pub fn Connection.receive(mut c: Connection, s: Segment, now: u64, mut mmds: Mmds) -> Option<Outgoing> {
+    c.heard_at = now
+    if s.has(RST) {
+        // A reset must be in the window, or anyone could forge one.
+        let ahead = s.seq.wrapping_sub(c.expected).to_u64()
+        if ahead == 0 || ahead < c.window() { c.phase = .Dead }
+        return .None
+    }
+    if s.has(SYN) {
+        // Until the handshake is over the client may repeat its SYN.
+        let repeated = !(c.phase is .Open) && s.opens() && s.seq.wrapping_add(1) == c.expected && s.mss == c.mss
+        if !repeated { return .Some(c.refuse(s)) }
+        c.phase = .Answering
+        return .None
+    }
+    if c.phase is .Answering { return .Some(c.refuse(s)) }
+    if s.has(ACK) && !c.acknowledge(s, now) { return .Some(c.refuse(s)) }
+    if !(c.phase is .Open) { return .None }
+    let heard_more = c.take_in(s)
+    c.serve(heard_more, now, mut mmds)
+}
+
+priv fn Connection.refuse(mut c: Connection, s: Segment) -> Outgoing {
+    c.phase = .Dead
+    refusal(s)
+}
+
+/// Notes what the client has received. Returns whether the connection can go on.
+priv fn Connection.acknowledge(mut c: Connection, s: Segment, now: u64) -> bool {
+    let open = c.phase is .Open
+    let progress = s.ack.wrapping_sub(c.acked)
+    let outstanding = c.next.wrapping_sub(c.acked)
+    // It acknowledged something we never sent, or something long settled.
+    if progress > outstanding { return open }
+    c.retries = 0
+    let edge = s.ack.wrapping_add(s.window.to_u32())
+    if progress > 0 {
+        c.acked = s.ack
+        c.sent_at = now
+        c.resend = false
+        c.phase = .Open
+    } else if outstanding > 0 {
+        if !open { return false }
+        // The same ACK again means a segment is missing (RFC 5681, 2). One that
+        // carries data or moves the window is about something else.
+        if s.payload.is_empty() && !s.has(FIN) && edge == c.edge { c.resend = true }
+    }
+    if after(edge, c.edge) { c.edge = edge }
+    true
+}
+
+/// Takes the segment's data and FIN if they come next in line. Returns whether
+/// there was data.
+priv fn Connection.take_in(mut c: Connection, s: Segment) -> bool {
+    let len = s.payload.len()
+    // A bare ACK in its place needs no answer. Anything else does, or probes of
+    // a full window and repeats of data we already have would never stop.
+    if len == 0 && !s.has(FIN) && s.seq == c.expected { return false }
+    c.owes_ack = true
+    if s.seq != c.expected || len > c.window() || c.peer_closed { return false }
+    c.inbox.push_bytes(s.payload)
+    c.expected = c.expected.wrapping_add(len.to_u32())
+    if s.has(FIN) {
+        c.expected = c.expected.wrapping_add(1)
+        c.peer_closed = true
+    }
+    len > 0
+}
+
+/// Answers the next request if the last response has arrived, and hangs up when
+/// there is nothing left to do.
+priv fn Connection.serve(mut c: Connection, heard_more: bool, now: u64, mut mmds: Mmds) -> Option<Outgoing> {
+    if !c.outbox.is_empty() && c.acked.wrapping_sub(c.start).to_u64() == c.outbox.len() {
+        c.outbox.clear()
+        c.start = c.acked
+    }
+    if c.rejected {
+        // Our FIN is out, yet the client keeps talking (RFC 9112, 9.6).
+        if heard_more && c.fin_sent { return .Some(c.reset()) }
+        c.inbox.clear()
+    } else if c.outbox.is_empty() && !c.closing {
+        if mmds.answer(c.inbox.view_of(), now) is .Some(answer) {
+            c.inbox.consume(answer.used)
+            c.rejected = answer.fatal
+            c.outbox = answer.response
+        }
+        if c.window() == 0 { return .Some(c.reset()) }
+    }
+    if c.outbox.is_empty() && (c.peer_closed || c.rejected) { c.closing = true }
+    .None
+}
+
+/// How much of the response lies past `from` and inside the client's window,
+/// at most a segment's worth.
+priv fn Connection.sendable(c: Connection, from: u32) -> u64 {
+    if c.outbox.is_empty() || !after(c.edge, from) { return 0 }
+    let left = c.outbox.len() - from.wrapping_sub(c.start).to_u64()
+    std.num.min(c.mss.to_u64(), std.num.min(left, c.edge.wrapping_sub(from).to_u64()))
+}
+
+/// When `send` has something to do: 0 for at once, `.None` for not until the
+/// client speaks.
+pub fn Connection.due(c: Connection) -> Option<u64> {
+    if c.phase is .Answering || c.owes_ack || c.resend || c.closing && !c.fin_sent { return .Some(0) }
+    if c.phase is .Open && c.sendable(c.next) > 0 { return .Some(0) }
+    if c.acked != c.next { .Some(c.sent_at + RETRY_NS) } else { .None }
+}
+
+/// Makes the segment that is due at `now`. Call only when `due` says so.
+pub fn Connection.send(mut c: Connection, now: u64) -> Outgoing {
+    let outstanding = c.acked != c.next
+    if c.phase is .Answering {
+        c.phase = .Answered
+        c.sent_at = now
+    } else if outstanding && now >= c.sent_at + RETRY_NS {
+        c.retries += 1
+        if c.retries >= RETRIES { return c.reset() }
+        c.sent_at = now
+        c.resend = true
+    }
+    let common = Outgoing { flags: ACK, seq: c.next, ack: c.expected, window: c.window().to_u16() }
+    if !(c.phase is .Open) {
+        c.resend = false
+        return Outgoing { flags: SYN | ACK, seq: c.acked, mss: c.mss, ..common }
+    }
+    let again = c.resend
+    c.resend = false
+    // Every segment acknowledges what we have so far.
+    c.owes_ack = false
+    let seq = if again { c.acked } else { c.next }
+    let len = c.sendable(seq)
+    if len > 0 {
+        let end = seq.wrapping_add(len.to_u32())
+        if after(end, c.next) { c.next = end }
+        if !outstanding { c.sent_at = now }
+        let from = seq.wrapping_sub(c.start).to_u64()
+        return Outgoing { seq, from, to: from + len, ..common }
+    }
+    if c.closing && !c.fin_sent {
+        c.fin_sent = true
+        c.sent_at = now
+        c.next = c.next.wrapping_add(1)
+        return Outgoing { flags: FIN | ACK, ..common }
+    }
+    // With no response pending, only the FIN can be what is missing.
+    if again && c.fin_sent { return Outgoing { flags: FIN | ACK, seq: c.acked, ..common } }
+    common
+}

@@ -1,0 +1,127 @@
+/// The virtio-mmio register block (virtio 1.2, section 4.2.2).
+namespace vmm.virtio
+
+const MAGIC: u64 = 0x7472_6976
+const VERSION: u64 = 2
+const VENDOR: u64 = 0
+
+const CONFIG_START: u64 = 0x100
+/// The driver stores a queue's index here once it has queued buffers.
+pub const NOTIFY: u64 = 0x050
+
+/// Why the device last raised its interrupt.
+const INTERRUPT_STATUS: u64 = 0x060
+/// The driver stores what it read there once it knows.
+pub const INTERRUPT_ACK: u64 = 0x064
+/// The other registers that a driver may load.
+const LOADS: [u64; 13] = [0x000, 0x004, 0x008, 0x00c, 0x010, 0x034, 0x044, 0x070, 0x0b0, 0x0b4, 0x0b8, 0x0bc, 0x0fc]
+
+/// Shows the guest all it can load. Whatever changes a register calls this.
+pub fn Device.show(d: Device) needs { vmm.Irq } {
+    vmm.Irq.show(d.line, INTERRUPT_STATUS, d.interrupt)
+    for at in LOADS { vmm.Irq.show(d.line, at, d.load(at, 4).to_u32()) }
+    for i in 0..(d.config.len() + 3) / 4 {
+        let word: u32 = 0
+        for k in 0..std.num.min(4, d.config.len() - i * 4) { word |= d.config[i * 4 + k].to_u32() << (k * 8).to_u32() }
+        vmm.Irq.show(d.line, CONFIG_START + i * 4, word)
+    }
+}
+
+/// Handles a load of `size` bytes at register `at`.
+pub fn Device.load(d: Device, at: u64, size: u8) -> u64 {
+    if at >= CONFIG_START { return d.load_config(at - CONFIG_START, size.to_u64()) }
+    // Registers are 32 bits wide; anything else reads as zero.
+    if size != 4 { return 0 }
+    match at {
+        0x000 => MAGIC
+        0x004 => VERSION
+        0x008 => d.kind.to_u64()
+        0x00c => VENDOR
+        0x010 => match d.offered_page {
+            0 => d.features & 0xffff_ffff
+            1 => d.features >> 32
+            _ => 0
+        }
+        0x034 => match d.current() { .Some(i) => d.queues[i].max_size.to_u64(), .None => 0 }
+        0x044 => match d.current() { .Some(i) => if d.queues[i].ready { 1 } else { 0 }, .None => 0 }
+        INTERRUPT_STATUS => d.interrupt.to_u64()
+        0x070 => d.status.to_u64()
+        // Length and base of the selected shared memory region: there is none.
+        0x0b0 | 0x0b4 | 0x0b8 | 0x0bc => 0xffff_ffff
+        0x0fc => d.generation.to_u64()
+        _ => 0
+    }
+}
+
+/// Handles a store of `size` bytes at register `at`.
+pub fn Device.store(mut d: Device, at: u64, size: u8, value: u64) -> Event {
+    if at >= CONFIG_START { return .Config { at: at - CONFIG_START, size, value } }
+    if size != 4 { return .Nothing }
+    let word = (value & 0xffff_ffff).to_u32()
+    match at {
+        0x014 => { d.offered_page = word }
+        0x020 => d.accept_features(word)
+        0x024 => { d.acked_page = word }
+        0x030 => { d.selected = word }
+        // Whoever serves an unfinished queue finds the new buffers anyway.
+        NOTIFY => return if value < d.queues.len() && d.queues[value].unfinished { .Nothing } else { .Notify { queue: value } }
+        INTERRUPT_ACK => { d.interrupt &= ~word }
+        0x070 => return d.set_status(word)
+        _ => d.configure_queue(at, word)
+    }
+    .Nothing
+}
+
+priv fn Device.current(d: Device) -> Option<u64> {
+    let i = d.selected.to_u64()
+    if i < d.queues.len() { .Some(i) } else { .None }
+}
+
+/// The driver may choose features only before it sets `FEATURES_OK`.
+priv fn Device.accept_features(mut d: Device, word: u32) {
+    if d.status & FEATURES_OK != 0 || d.acked_page > 1 { return }
+    let shift = d.acked_page.to_u64() * 32
+    d.acked = (d.acked & ~(0xffff_ffff << shift)) | (word.to_u64() << shift)
+}
+
+/// Queue registers are writable only between `FEATURES_OK` and `DRIVER_OK`, so
+/// a running queue's addresses never move.
+priv fn Device.configure_queue(mut d: Device, at: u64, word: u32) {
+    if d.status & (FEATURES_OK | DRIVER_OK) != FEATURES_OK { return }
+    let .Some(i) = d.current() else { return }
+    match at {
+        0x038 => { d.queues[i].size = (word & 0xffff).to_u16() }
+        0x044 => { d.queues[i].ready = word == 1 }
+        0x080 => { d.queues[i].desc = low(d.queues[i].desc, word) }
+        0x084 => { d.queues[i].desc = high(d.queues[i].desc, word) }
+        0x090 => { d.queues[i].avail = low(d.queues[i].avail, word) }
+        0x094 => { d.queues[i].avail = high(d.queues[i].avail, word) }
+        0x0a0 => { d.queues[i].used = low(d.queues[i].used, word) }
+        0x0a4 => { d.queues[i].used = high(d.queues[i].used, word) }
+        _ => {}
+    }
+}
+
+priv fn low(old: u64, word: u32) -> u64 { (old & ~0xffff_ffff) | word.to_u64() }
+priv fn high(old: u64, word: u32) -> u64 { (old & 0xffff_ffff) | word.to_u64() << 32 }
+
+priv fn Device.set_status(mut d: Device, status: u32) -> Event {
+    if status == 0 { d.reset(); return .Reset }
+    // The driver may only add bits, and only the device sets NEEDS_RESET.
+    let added = status & ~d.status & ~NEEDS_RESET
+    if added & FEATURES_OK != 0 {
+        // Refusing the bit is how a device rejects a feature set.
+        if d.acked & ~d.features != 0 || d.acked & F_VERSION_1 == 0 { return .Nothing }
+        for i in 0..d.queues.len() { d.queues[i].event_index = d.acked & F_EVENT_IDX != 0 }
+    }
+    if added & DRIVER_OK != 0 && (d.status | added) & FEATURES_OK == 0 { return .Nothing }
+    d.status |= added
+    if added & DRIVER_OK != 0 { .Activate } else { .Nothing }
+}
+
+priv fn Device.load_config(d: Device, at: u64, size: u64) -> u64 {
+    let value: u64 = 0
+    if size > d.config.len() || at > d.config.len() - size { return 0 }
+    for i in 0..size { value |= d.config[at + i].to_u64() << (i * 8) }
+    value
+}

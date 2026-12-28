@@ -1,0 +1,34 @@
+/// The header of an arm64 Linux `Image` (Documentation/arch/arm64/booting.rst).
+namespace vmm.image
+
+pub const HEADER_SIZE: u64 = 64
+const ALIGN: u64 = 0x20_0000
+
+@derive(Copy, Eq, Show)
+pub enum Error { NotAnImage, TooLarge { need: u64, have: u64 } }
+
+/// Where a kernel goes in guest memory.
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    pub load: u64
+    /// Bytes the kernel occupies once running, including zeroed data.
+    pub size: u64
+}
+
+/// Places the kernel whose file starts with `header` in the DRAM at `dram`.
+pub fn place(header: [u8], file_size: u64, dram: u64, dram_size: u64) -> Placement fails { Error } {
+    if header.len() < HEADER_SIZE { fail .NotAnImage }
+    if !std.bytes.eq(header[56..60], b"ARM\x64") { fail .NotAnImage }
+    let offset = std.bytes.load_u64_le(header, 8)
+    let stated = std.bytes.load_u64_le(header, 16)
+    // Kernels before 3.17 left both fields unset.
+    let text = if stated == 0 { 0x8_0000 } else { offset }
+    let size = std.num.max(stated, file_size)
+    // Linux wants the image `text` bytes past a 2 MiB boundary. The first such
+    // boundary after the system area is the start of ordinary memory.
+    let start = vmm.layout.SYSTEM_SIZE
+    if text >= ALIGN || size > dram_size || start + text > dram_size - size {
+        fail .TooLarge { need: size, have: dram_size }
+    }
+    Placement { load: dram + start + text, size }
+}

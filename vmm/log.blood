@@ -1,0 +1,41 @@
+/// Log lines in Firecracker's format.
+namespace vmm.log
+
+@derive(Copy, Eq, Show)
+pub enum Level { Off, Error, Warn, Info, Debug, Trace }
+
+/// Reads a level's name in any case.
+pub fn Level.read(name: str) -> Option<Level> {
+    match name.lower() {
+        "off" => .Some(.Off)
+        "error" => .Some(.Error)
+        "warn" | "warning" => .Some(.Warn)
+        "info" => .Some(.Info)
+        "debug" => .Some(.Debug)
+        "trace" => .Some(.Trace)
+        _ => .None
+    }
+}
+
+/// Whether a line at `level` passes `limit`.
+pub fn Level.passes(level: Level, limit: Level) -> bool { level.rank() <= limit.rank() }
+
+priv fn Level.rank(l: Level) -> u8 { match l { .Off => 0, .Error => 1, .Warn => 2, .Info => 3, .Debug => 4, .Trace => 5 } }
+
+priv fn Level.name(l: Level) -> str { match l { .Off => "OFF", .Error => "ERROR", .Warn => "WARN", .Info => "INFO", .Debug => "DEBUG", .Trace => "TRACE" } }
+
+/// What every line shows.
+pub struct Format { pub id: str, pub show_level: bool = false, pub show_origin: bool = false }
+
+/// One line, with its end. `origin` is the source file it comes from.
+pub fn Format.line(f: Format, at: std.time.DateTime, level: Level, origin: str, message: str) -> str {
+    let out = std.time.format_civil(at, "%FT%T.%N")
+    out.push(" [${f.id}:main")
+    if f.show_level { out.push(":${level.name()}") }
+    if f.show_origin { out.push(":$origin") }
+    out.push("] ")
+    // One message is one line, whatever a client put in it.
+    out.push(message.replace("\n", "\\n"))
+    out.push("\n")
+    out
+}

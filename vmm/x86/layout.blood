@@ -1,0 +1,77 @@
+/// The x86-64 guest physical address map. It matches Firecracker's, so a guest
+/// sees the same machine under either monitor.
+namespace vmm.x86
+
+/// Port `p` is reported and served as the address `PORTS + p`. Physical
+/// addresses have at most 52 bits, so no memory access can reach a port.
+pub const PORTS: u64 = 1 << 63
+
+pub const COM1: u64 = 0x3f8
+pub const COM1_IRQ: u32 = 4
+pub const KEYBOARD: u64 = 0x60
+pub const KEYBOARD_PORTS: u64 = 5
+pub const KEYBOARD_IRQ: u32 = 1
+
+/// Lines below this one belong to legacy devices.
+pub const FIRST_IRQ: u32 = 5
+/// The last input of the I/O APIC.
+pub const LAST_IRQ: u32 = 23
+
+pub const GDT: u64 = 0x500
+pub const IDT: u64 = 0x520
+/// Firecracker's place for the PVH start information.
+pub const PVH_INFO: u64 = 0x6000
+pub const PVH_MODULES: u64 = 0x6040
+/// Never used together: the PVH memory map and the Linux "zero page".
+pub const PVH_MEMORY_MAP: u64 = 0x7000
+pub const ZERO_PAGE: u64 = 0x7000
+pub const STACK: u64 = 0x8ff0
+pub const PML4: u64 = 0x9000
+pub const PDPT: u64 = 0xa000
+pub const PAGE_DIRECTORY: u64 = 0xb000
+pub const COMMAND_LINE: u64 = 0x2_0000
+/// The longest command line, with its final NUL.
+pub const COMMAND_LINE_SIZE: u64 = 2048
+
+/// Reserved for the MP and ACPI tables and, at the end, `vmm.generation`. It starts where Linux looks for the MP
+/// table, in the last KiB of the first 640 KiB, and ends at the ACPI root.
+pub const SYSTEM_START: u64 = 0x9_fc00
+pub const RSDP: u64 = 0xe_0000
+pub const SYSTEM_END: u64 = RSDP
+pub const SYSTEM_SIZE: u64 = SYSTEM_END - SYSTEM_START
+
+/// Kernels load at or above this address.
+pub const HIGH_MEMORY: u64 = 0x10_0000
+
+/// RAM leaves out three holes for devices.
+pub const HOLE32_START: u64 = 0xc000_0000
+pub const HOLE32_END: u64 = 1 << 32
+pub const HOLE64_START: u64 = 256 << 30
+/// The hole for 64-bit devices, then the one for pmem and memory hotplug.
+pub const HOLE64_END: u64 = 1024 << 30
+
+/// Slot 0 of the 32-bit hole is the boot timer's.
+pub const VIRTIO_START: u64 = HOLE32_START + vmm.layout.MMIO_SLOT
+pub const IO_APIC: u64 = 0xfec0_0000
+pub const LOCAL_APIC: u64 = 0xfee0_0000
+pub const PCI_CONFIG_SIZE: u64 = 256 << 20
+pub const PCI_CONFIG: u64 = IO_APIC - PCI_CONFIG_SIZE
+/// Three pages that KVM needs on older Intel processors.
+pub const TSS: u64 = 0xfffb_d000
+
+/// Where `size` bytes of RAM go: below, between and above the holes.
+pub fn ram(size: u64) -> Vec<vmm.Range> {
+    let out: Vec<vmm.Range> = []
+    let left = size
+    let spaces = [
+        vmm.Range { at: 0, len: HOLE32_START }
+        vmm.Range { at: HOLE32_END, len: HOLE64_START - HOLE32_END }
+        vmm.Range { at: HOLE64_END, len: PORTS - HOLE64_END }
+    ]
+    for space in spaces {
+        let len = std.num.min(left, space.len)
+        if len > 0 { out.push(vmm.Range { at: space.at, len }) }
+        left -= len
+    }
+    out
+}

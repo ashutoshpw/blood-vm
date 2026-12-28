@@ -1,0 +1,120 @@
+/// A flattened device tree writer (devicetree specification v0.4, chapter 5).
+namespace vmm.fdt
+
+const MAGIC: u32 = 0xd00d_feed
+const HEADER_SIZE: u64 = 40
+const RESERVE_MAP_SIZE: u64 = 16
+
+const BEGIN_NODE: u32 = 1
+const END_NODE: u32 = 2
+const PROP: u32 = 3
+const END: u32 = 9
+
+pub struct Writer {
+    priv tree: std.bytes.Bytes
+    priv names: std.bytes.Bytes
+    priv depth: u64
+}
+
+pub fn Writer.new() -> Writer {
+    Writer { tree: std.bytes.Bytes.with_capacity(4096), names: std.bytes.Bytes.with_capacity(512), depth: 0 }
+}
+
+pub fn Writer.begin(mut w: Writer, name: str) {
+    w.tree.push_u32_be(BEGIN_NODE)
+    w.tree.push_str(name)
+    w.tree.push_byte(0)
+    pad4(mut w.tree)
+    w.depth += 1
+}
+
+pub fn Writer.end(mut w: Writer) {
+    w.depth -= 1
+    w.tree.push_u32_be(END_NODE)
+}
+
+/// Writes one node: `body` adds its properties and children.
+pub fn Writer.node(mut w: Writer, name: str, body: (mut Writer) -> ()) {
+    w.begin(name)
+    body(mut w)
+    w.end()
+}
+
+pub fn Writer.bytes(mut w: Writer, name: str, value: [u8]) {
+    let at = intern(mut w.names, name)
+    w.tree.push_u32_be(PROP)
+    w.tree.push_u32_be(value.len().to_u32())
+    w.tree.push_u32_be(at)
+    w.tree.push_bytes(value)
+    pad4(mut w.tree)
+}
+
+pub fn Writer.empty(mut w: Writer, name: str) { w.bytes(name, []) }
+
+/// One or more NUL-terminated strings, as `compatible` lists take.
+pub fn Writer.text(mut w: Writer, name: str, values: [str]) {
+    let out = std.bytes.Bytes.new()
+    for v in values {
+        out.push_str(v)
+        out.push_byte(0)
+    }
+    w.bytes(name, out.view_of())
+}
+
+pub fn Writer.cells(mut w: Writer, name: str, values: [u32]) {
+    let out = std.bytes.Bytes.with_capacity(values.len() * 4)
+    for v in values { out.push_u32_be(v) }
+    w.bytes(name, out.view_of())
+}
+
+pub fn Writer.words(mut w: Writer, name: str, values: [u64]) {
+    let out = std.bytes.Bytes.with_capacity(values.len() * 8)
+    for v in values { out.push_u64_be(v) }
+    w.bytes(name, out.view_of())
+}
+
+/// The finished blob. Every node must have been closed.
+pub fn Writer.finish(move w: Writer) -> Vec<u8> {
+    assert w.depth == 0
+    let Writer { tree, names, .. } = move w
+    tree.push_u32_be(END)
+    let tree_at = HEADER_SIZE + RESERVE_MAP_SIZE
+    let names_at = tree_at + tree.len()
+    let total = names_at + names.len()
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_be(MAGIC)
+    out.push_u32_be(total.to_u32())
+    out.push_u32_be(tree_at.to_u32())
+    out.push_u32_be(names_at.to_u32())
+    out.push_u32_be(HEADER_SIZE.to_u32())
+    out.push_u32_be(17)
+    out.push_u32_be(16)
+    out.push_u32_be(0)
+    out.push_u32_be(names.len().to_u32())
+    out.push_u32_be(tree.len().to_u32())
+    // An empty reservation map is one all-zero entry.
+    out.push_u64_be(0)
+    out.push_u64_be(0)
+    out.push_bytes(tree.view_of())
+    out.push_bytes(names.view_of())
+    out.into_vec()
+}
+
+priv fn pad4(mut b: std.bytes.Bytes) {
+    while b.len() % 4 != 0 { b.push_byte(0) }
+}
+
+/// The offset of `name` in the strings block, reusing an earlier copy.
+priv fn intern(mut names: std.bytes.Bytes, name: str) -> u32 {
+    let at: u64 = 0
+    let all = names.view_of()
+    while at < all.len() {
+        let end = std.bytes.find_byte(all, at, all.len(), 0)
+        if std.bytes.eq(all[at..end], std.bytes.of_str(name)) { return at.to_u32() }
+        at = end + 1
+    }
+    let fresh = names.len()
+    names.push_str(name)
+    names.push_byte(0)
+    fresh.to_u32()
+}

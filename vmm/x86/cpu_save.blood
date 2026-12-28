@@ -1,0 +1,238 @@
+/// A vCPU in a state file: the structures KVM reads and writes, as 64-bit
+/// words. The file may be forged, so `decode` refuses whatever KVM itself
+/// wouldn't catch, or would let the guest have.
+namespace vmm.x86
+
+// Sizes of KVM's structures in words.
+pub const REGS_WORDS: u64 = 18
+pub const XCRS_WORDS: u64 = 49
+pub const DEBUG_WORDS: u64 = 16
+pub const LAPIC_WORDS: u64 = 128
+pub const EVENTS_WORDS: u64 = 8
+/// `struct kvm_xsave` before processors had more state than it holds.
+pub const XSAVE_WORDS: u64 = 512
+/// Six times what AMX needs, which has the largest state so far.
+const MAX_XSAVE_WORDS: u64 = 8192
+pub const MAX_LEAVES: u64 = 256
+/// KVM takes no more at once.
+pub const MAX_MSRS: u64 = 255
+
+pub struct CpuState {
+    pub cpuid: Cpuid
+    /// How fast the guest's time stamp counter runs, or zero if KVM can't tell.
+    pub tsc_khz: u64
+    pub mp_state: u64
+    /// The shadow stack pointer, if the guest has shadow stacks.
+    pub ssp: u64 = 0
+    pub regs: Vec<u64>
+    pub sregs: Vec<u64>
+    pub xcrs: Vec<u64>
+    pub debug: Vec<u64>
+    pub lapic: Vec<u64>
+    pub events: Vec<u64>
+    /// As large as the processor needs.
+    pub xsave: Vec<u64>
+    /// `struct kvm_msrs`: the count, then an index and a value each.
+    pub msrs: Vec<u64>
+}
+
+pub fn CpuState.encode(s: CpuState) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    for word in [s.tsc_khz, s.mp_state, s.ssp] { w.push_u64_le(word) }
+    push_words(mut w, s.regs)
+    push_words(mut w, s.sregs)
+    push_words(mut w, s.xcrs)
+    push_words(mut w, s.debug)
+    push_words(mut w, s.lapic)
+    push_words(mut w, s.events)
+    push_some(mut w, s.xsave)
+    push_some(mut w, s.cpuid.to_words())
+    push_some(mut w, s.msrs)
+    w.into_vec()
+}
+
+priv fn push_words(mut w: std.bytes.Writer, words: [u64]) { for word in words { w.push_u64_le(word) } }
+
+priv fn push_some(mut w: std.bytes.Writer, words: [u64]) {
+    w.push_u32_le(words.len().to_u32())
+    push_words(mut w, words)
+}
+
+pub fn CpuState.decode(saved: [u8]) -> CpuState fails { vmm.snapshot.Bad } {
+    let r = std.bytes.Reader.new(saved)
+    let .Some(s) = read_cpu(mut r) else { fail .Contents }
+    if !r.is_empty() || s.cpuid.has_nesting() { fail .Contents }
+    if s.msrs.len() % 2 == 0 || s.msrs.len() / 2 != s.msrs[0] { fail .Contents }
+    // KVM trusts the monitor with registers that it keeps from the guest.
+    for i in 0..s.msrs[0] { if !is_saved_msr(s.msrs[1 + 2 * i]) { fail .Contents } }
+    s
+}
+
+/// Who made the processor of a saved vCPU.
+pub fn CpuState.vendor(saved: [u8]) -> Option<Vendor> {
+    let s = (try CpuState.decode(saved)).ok()?
+    (try s.cpuid.vendor()).ok()
+}
+
+priv fn read_cpu(mut r: std.bytes.Reader) -> Option<CpuState> {
+    .Some(CpuState {
+        tsc_khz: r.u64_le()?
+        mp_state: r.u64_le()?
+        ssp: r.u64_le()?
+        regs: read_words(mut r, REGS_WORDS)?
+        sregs: read_words(mut r, SREGS_WORDS)?
+        xcrs: read_words(mut r, XCRS_WORDS)?
+        debug: read_words(mut r, DEBUG_WORDS)?
+        lapic: read_words(mut r, LAPIC_WORDS)?
+        events: read_words(mut r, EVENTS_WORDS)?
+        xsave: read_some(mut r, XSAVE_WORDS, MAX_XSAVE_WORDS)?
+        cpuid: Cpuid.from_words(read_some(mut r, 1, 1 + MAX_LEAVES * LEAF_WORDS)?)
+        msrs: read_some(mut r, 1, 1 + MAX_MSRS * 2)?
+    })
+}
+
+priv fn read_words(mut r: std.bytes.Reader, count: u64) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for _ in 0..count { out.push(r.u64_le()?) }
+    .Some(out)
+}
+
+/// Reads as many words as it says there are, if that is `least` to `most`.
+priv fn read_some(mut r: std.bytes.Reader, least: u64, most: u64) -> Option<Vec<u64>> {
+    let count = r.u32_le()?.to_u64()
+    if count < least || count > most { return .None }
+    read_words(mut r, count)
+}
+
+pub const MSR_TSC: u64 = 0x10
+pub const MSR_TSC_DEADLINE: u64 = 0x6e0
+
+/// What makes a register part of a vCPU's state.
+@derive(Copy, Eq, Show)
+enum Because {
+    /// The host's KVM lists it.
+    Listed
+    // The guest has a feature. KVM's list leaves some of these out.
+    MemoryTypes
+    MachineChecks
+    ControlFlow
+    ShadowStack
+    BoundsChecks
+}
+
+/// The registers that belong in a snapshot, as first and last. The rest of
+/// KVM's list is either in another structure or belongs to what guests don't
+/// get: performance counters, branch records, Hyper-V's interface and nested
+/// virtualization. The two clock registers are apart, because they are restored
+/// when the guest resumes.
+const SAVED_MSRS: [(u64, u64, Because); 31] = [
+    (0x34, 0x34, .Listed), // SMI_COUNT
+    (0x3a, 0x3b, .Listed), // IA32_FEAT_CTL, IA32_TSC_ADJUST
+    (0x48, 0x48, .Listed), // IA32_SPEC_CTRL
+    (0x8b, 0x8b, .Listed), // IA32_UCODE_REV
+    (0x9e, 0x9e, .Listed), // IA32_SMBASE
+    (0xce, 0xce, .Listed), // PLATFORM_INFO
+    (0x122, 0x122, .Listed), // IA32_TSX_CTRL
+    (0x140, 0x140, .Listed), // MISC_FEATURES_ENABLES
+    (0x174, 0x176, .Listed), // SYSENTER's three
+    (0x17a, 0x17a, .Listed), // IA32_MCG_STATUS
+    (0x1a0, 0x1a0, .Listed), // IA32_MISC_ENABLE
+    (0x1c4, 0x1c5, .Listed), // IA32_XFD and its error: what of AMX is switched off
+    (0x1d9, 0x1d9, .Listed), // IA32_DEBUGCTL
+    (0x1fc, 0x1fc, .Listed), // IA32_POWER_CTL
+    (0x200, 0x20f, .MemoryTypes), // Variable ranges
+    (0x250, 0x250, .MemoryTypes), // Fixed ranges
+    (0x258, 0x259, .MemoryTypes),
+    (0x268, 0x26f, .MemoryTypes),
+    (0x277, 0x277, .MemoryTypes), // IA32_PAT
+    (0x2ff, 0x2ff, .MemoryTypes), // The default
+    (0x400, 0x47f, .MachineChecks), // The 32 banks that KVM emulates
+    (0x6a0, 0x6a0, .ControlFlow), // IA32_U_CET
+    (0x6a2, 0x6a2, .ControlFlow), // IA32_S_CET
+    (0x6a4, 0x6a8, .ShadowStack), // One pointer per privilege level, and their table
+    (0xd90, 0xd90, .BoundsChecks), // IA32_BNDCFGS
+    (0xda0, 0xda0, .Listed), // IA32_XSS
+    (0x4b56_4d00, 0x4b56_4dff, .Listed), // KVM's own: clock, steal time, page faults
+    (0xc000_0081, 0xc000_0084, .Listed), // SYSCALL's four
+    (0xc000_0102, 0xc000_0103, .Listed), // KERNEL_GS_BASE, TSC_AUX
+    (0xc001_0015, 0xc001_0015, .Listed), // AMD's HWCR
+    (0xc001_011f, 0xc001_011f, .Listed), // AMD's VIRT_SPEC_CTRL
+]
+
+/// Whether any vCPU's state may have register `index`.
+priv fn is_saved_msr(index: u64) -> bool { SAVED_MSRS.any { m => index >= m.0 && index <= m.1 } }
+
+/// The registers to save for a vCPU with the features `c`, on a host whose KVM
+/// lists `listed`.
+pub fn msrs_to_save(listed: [u32], c: Cpuid) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for (first, last, because) in SAVED_MSRS {
+        for index in first..last + 1 {
+            if (if because == .Listed { listed.any { l => l.to_u64() == index } } else { c.gives(because) }) { out.push(index) }
+        }
+    }
+    out
+}
+
+priv fn Cpuid.gives(c: Cpuid, why: Because) -> bool {
+    let basic = c.features(1)
+    let extended = c.features(7)
+    match why {
+        .Listed => false
+        .MemoryTypes => basic.edx >> 12 & 1 != 0
+        .MachineChecks => basic.edx >> 7 & 1 != 0
+        .ControlFlow => c.has_shadow_stack() || extended.edx >> 20 & 1 != 0
+        .ShadowStack => c.has_shadow_stack()
+        .BoundsChecks => extended.ebx >> 14 & 1 != 0
+    }
+}
+
+pub fn Cpuid.has_shadow_stack(c: Cpuid) -> bool { c.features(7).ecx >> 7 & 1 != 0 }
+
+/// Whether the guest may run guests of its own. BloodVM never lets it, and
+/// doesn't save the state of those.
+priv fn Cpuid.has_nesting(c: Cpuid) -> bool {
+    c.leaves.any { l => l.function == 1 && l.ecx >> 5 & 1 != 0 || l.function == 0x8000_0001 && l.ecx >> 2 & 1 != 0 }
+}
+
+/// The leaf `function`, or one without any features.
+priv fn Cpuid.features(c: Cpuid, function: u32) -> Leaf {
+    match c.find(function, 0) { .Some(i) => c.leaves[i], .None => Leaf { function } }
+}
+
+/// What makes a vCPU's time.
+@derive(Copy, Eq, Show)
+pub struct CpuClock {
+    pub tsc: u64
+    /// When the local APIC's timer goes off, on the same counter.
+    pub deadline: u64
+    /// KVM's paravirtual clock in nanoseconds, read right after `tsc`.
+    pub kvm_ns: u64
+}
+
+pub fn CpuClock.encode(c: CpuClock) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    for word in [c.tsc, c.deadline, c.kvm_ns] { w.push_u64_le(word) }
+    w.into_vec()
+}
+
+pub fn CpuClock.decode(saved: [u8]) -> CpuClock fails { vmm.snapshot.Bad } {
+    let r = std.bytes.Reader.new(saved)
+    let .Some(words) = read_words(mut r, 3) else { fail .Contents }
+    if !r.is_empty() { fail .Contents }
+    CpuClock { tsc: words[0], deadline: words[1], kvm_ns: words[2] }
+}
+
+/// The clock after `ns` more nanoseconds on a counter of `khz`. A forged one
+/// may wrap.
+pub fn CpuClock.after(c: CpuClock, ns: u64, khz: u64) -> CpuClock {
+    let ticks = (ns / 1_000_000).wrapping_mul(khz).wrapping_add((ns % 1_000_000).wrapping_mul(khz) / 1_000_000)
+    CpuClock { tsc: c.tsc.wrapping_add(ticks), kvm_ns: c.kvm_ns.wrapping_add(ns), ..c }
+}
+
+/// Whether the counter of a host at `host_khz` can pass for one at `khz`. The
+/// frequency is measured at each boot, so it differs a little on equal hosts.
+pub fn is_same_rate(khz: u64, host_khz: u64) -> bool {
+    let apart = std.num.max(khz, host_khz) - std.num.min(khz, host_khz)
+    apart <= khz / 4000
+}

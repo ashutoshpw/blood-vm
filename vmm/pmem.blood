@@ -1,0 +1,81 @@
+/// The virtio persistent memory device (virtio 1.3, section 5.19): a file the
+/// guest reaches as memory. The device itself only makes writes durable.
+namespace vmm.pmem
+
+/// Linux maps persistent memory in pieces this large.
+pub const ALIGN: u64 = 0x20_0000
+
+const REQUEST_SIZE: u64 = 4
+const FLUSH: u32 = 0
+const OK: u32 = 0
+const FAILED: u32 = 0xffff_ffff
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Config {
+    pub id: str
+    pub path_on_host: str
+    pub root_device: bool = false
+    pub read_only: bool = false
+    pub rate_limiter: Option<vmm.config.RateLimiter> = .None
+}
+
+/// Checks that at most one device, disk or persistent memory, is the root.
+pub fn check_root(all: [Config], has_root_disk: bool) fails { SecondRoot } {
+    let taken = has_root_disk
+    for c in all {
+        if c.root_device && taken { fail SecondRoot { disk: has_root_disk } }
+        taken = taken || c.root_device
+    }
+}
+
+/// `disk` says that the other root device is a disk.
+@derive(Copy, Eq, Show)
+pub struct SecondRoot { pub disk: bool }
+
+pub fn SecondRoot.message(e: SecondRoot) -> str {
+    if e.disk { "Attempt to add pmem as a root device while the root device defined as a block device" } else { "A root pmem device already exist" }
+}
+
+pub struct Pmem {
+    pub file: vmm.DiskId
+    /// Where the guest finds the memory.
+    pub at: u64
+    pub size: u64
+}
+
+/// The memory a file of `len` bytes takes up.
+pub fn mapped_size(len: u64) -> u64 { (len + ALIGN - 1) / ALIGN * ALIGN }
+
+pub fn Pmem.device(p: Pmem, line: u32) -> vmm.virtio.Device {
+    let space = std.bytes.Bytes.zeroed(16)
+    space.put_u64_le(0, p.at)
+    space.put_u64_le(8, p.size)
+    vmm.virtio.Device.new(vmm.virtio.ID_PMEM, line, 0, space.into_vec(), [256]).without_event_index()
+}
+
+/// Answers every queued request. One flush covers all requests taken before it.
+pub fn Pmem.serve(p: Pmem, mut q: vmm.virtio.Queue) -> bool needs { vmm.Ram, vmm.Disk } fails { vmm.virtio.Broken } {
+    let taken: Vec<vmm.virtio.Chain> = []
+    while taken.len() < q.size.to_u64() {
+        let .Some(chain) = q.pop()? else { break }
+        taken.push(chain)
+    }
+    if taken.is_empty() { return true }
+    let status = if (try vmm.Disk.flush(p.file)) is .Ok(_) { OK } else { FAILED }
+    for chain in taken { q.push(chain.head, answer(chain, status))? }
+    true
+}
+
+/// Writes `status` if the request is a flush. Returns how many bytes it wrote.
+priv fn answer(chain: vmm.virtio.Chain, status: u32) -> u32 needs { vmm.Ram } {
+    if chain.readable_len() != REQUEST_SIZE || chain.writable_len() != REQUEST_SIZE { return 0 }
+    try {
+        if std.bytes.load_u32_le(vmm.virtio.gather(chain.readable, REQUEST_SIZE)?, 0) != FLUSH { return 0 }
+        let out = std.bytes.Bytes.zeroed(REQUEST_SIZE)
+        out.put_u32_le(0, status)
+        vmm.virtio.scatter(chain.writable, 0, out.view_of())?.to_u32()
+    } catch {
+        vmm.BadAddress { .. } => 0
+    }
+}

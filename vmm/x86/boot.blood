@@ -1,0 +1,243 @@
+/// What an x86-64 guest finds in memory and registers when it starts.
+namespace vmm.x86
+
+/// The kernel command line, with its final NUL, has more than `limit` bytes.
+@derive(Copy, Eq, Show)
+pub struct CommandLineTooLong { pub limit: u64 }
+
+pub struct Machine {
+    pub cpus: u64
+    pub ram_size: u64
+    pub command_line: str
+    pub initrd: Option<(u64, u64)> = .None
+    pub devices: AcpiDevices = AcpiDevices {}
+}
+
+/// Writes everything the kernel needs to know and returns the address of the
+/// information it is started with, which also tells the protocol.
+pub fn Machine.describe(m: Machine, k: Kernel) -> u64 needs { vmm.Ram } fails { vmm.BadAddress, CommandLineTooLong } {
+    let line = std.bytes.Bytes.new()
+    line.push_str(m.command_line)
+    line.push_byte(0)
+    if line.len() > COMMAND_LINE_SIZE { fail CommandLineTooLong { limit: COMMAND_LINE_SIZE } }
+    vmm.Ram.write(COMMAND_LINE, line.view_of())?
+
+    let mp = mp_table(SYSTEM_START, m.cpus)
+    vmm.Ram.write(SYSTEM_START, mp)?
+    let (tables, xsdt) = acpi_tables(SYSTEM_START + mp.len(), m.cpus, m.devices)
+    vmm.Ram.write(SYSTEM_START + mp.len(), tables)?
+    vmm.Ram.write(RSDP, rsdp(xsdt))?
+
+    vmm.Ram.write(GDT, words(gdt(k.protocol)))?
+    vmm.Ram.write(IDT, words([0]))?
+    match k.protocol {
+        .Pvh => {
+            vmm.Ram.write(PVH_INFO, m.pvh_info())?
+            vmm.Ram.write(PVH_MEMORY_MAP, m.pvh_memory_map())?
+            PVH_INFO
+        }
+        .Linux64 => {
+            vmm.Ram.write(PML4, words([PDPT | PRESENT_WRITABLE]))?
+            vmm.Ram.write(PDPT, words([PAGE_DIRECTORY | PRESENT_WRITABLE]))?
+            vmm.Ram.write(PAGE_DIRECTORY, words(first_gigabyte()))?
+            vmm.Ram.write(ZERO_PAGE, m.zero_page(k, line.len()))?
+            ZERO_PAGE
+        }
+    }
+}
+
+/// The protocol whose information is at `context`.
+pub fn protocol_of(context: u64) -> Protocol { if context == PVH_INFO { .Pvh } else { .Linux64 } }
+
+/// Adds `arg` to a kernel command line. What follows `--` belongs to init, so
+/// it goes before that.
+pub fn with_arg(line: str, arg: str) -> str {
+    let at = line.find(" -- ") ?? line.len()
+    "${line[..at]} $arg${line[at..]}"
+}
+
+/// How the command line names virtio slot `i`, for kernels without ACPI.
+pub fn virtio_arg(i: u64) -> str {
+    let digits = std.bytes.Bytes.new()
+    digits.push_hex(VIRTIO_START + i * vmm.layout.MMIO_SLOT, 8, .Lower)
+    "virtio_mmio.device=4K@0x${std.text.from_utf8_lossy(digits.view_of())}:${FIRST_IRQ + i.to_u32()}"
+}
+
+// Memory map entry types.
+const E820_RAM: u32 = 1
+const E820_RESERVED: u32 = 2
+
+priv fn memory_map(ram_size: u64) -> Vec<(vmm.Range, u32)> {
+    let out = [
+        (vmm.Range { at: 0, len: SYSTEM_START }, E820_RAM)
+        (vmm.Range { at: SYSTEM_START, len: SYSTEM_SIZE }, E820_RESERVED)
+        (vmm.Range { at: PCI_CONFIG, len: PCI_CONFIG_SIZE }, E820_RESERVED)
+    ].to_vec()
+    for r in ram(ram_size) {
+        let at = std.num.max(r.at, HIGH_MEMORY)
+        let end = r.at + r.len
+        if at < end { out.push((vmm.Range { at, len: end - at }, E820_RAM)) }
+    }
+    out
+}
+
+/// `struct hvm_start_info` and, for an initrd, one `struct hvm_modlist_entry`.
+priv fn Machine.pvh_info(m: Machine) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(PVH_MODULES - PVH_INFO + 32)
+    out.put_u32_le(0, 0x336e_c578)
+    out.put_u32_le(4, 1)
+    if m.initrd is .Some((at, len)) {
+        out.put_u32_le(12, 1)
+        out.put_u64_le(16, PVH_MODULES)
+        out.put_u64_le(PVH_MODULES - PVH_INFO, at)
+        out.put_u64_le(PVH_MODULES - PVH_INFO + 8, len)
+    }
+    out.put_u64_le(24, COMMAND_LINE)
+    out.put_u64_le(40, PVH_MEMORY_MAP)
+    out.put_u32_le(48, memory_map(m.ram_size).len().to_u32())
+    out.into_vec()
+}
+
+/// `struct hvm_memmap_table_entry`, one per range.
+priv fn Machine.pvh_memory_map(m: Machine) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for (r, kind) in memory_map(m.ram_size) {
+        out.push_u64_le(r.at)
+        out.push_u64_le(r.len)
+        out.push_u32_le(kind)
+        out.push_u32_le(0)
+    }
+    out.into_vec()
+}
+
+/// `struct boot_params` (Documentation/arch/x86/zero-page.rst).
+priv fn Machine.zero_page(m: Machine, k: Kernel, line_size: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(0x1000)
+    out.put_u64_le(0x70, RSDP)
+    out.copy_from_slice(SETUP, k.setup, 0, k.setup.len())
+    // An ELF file has no setup header; the alignment must not be zero.
+    if k.setup.is_empty() { out.put_u32_le(0x230, 0x100_0000) }
+    out.put_u16_le(0x1fe, 0xaa55)
+    out.copy_from_slice(SETUP_MAGIC, b"HdrS", 0, 4)
+    // A boot loader without a number of its own.
+    out.set(0x210, 0xff)
+    if m.initrd is .Some((at, len)) {
+        out.put_u32_le(0x218, at.to_u32())
+        out.put_u32_le(0x21c, len.to_u32())
+    }
+    out.put_u32_le(0x228, COMMAND_LINE.to_u32())
+    out.put_u32_le(0x238, line_size.to_u32())
+    let map = memory_map(m.ram_size)
+    out.set(0x1e8, map.len().to_u8())
+    for i in 0..map.len() {
+        let (r, kind) = map[i]
+        out.put_u64_le(0x2d0 + i * 20, r.at)
+        out.put_u64_le(0x2d8 + i * 20, r.len)
+        out.put_u32_le(0x2e0 + i * 20, kind)
+    }
+    out.into_vec()
+}
+
+const PRESENT_WRITABLE: u64 = 0x03
+const LARGE_PAGE: u64 = 0x80
+
+/// Maps the first GiB to itself with 2 MiB pages.
+priv fn first_gigabyte() -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..512 { out.push(i << 21 | LARGE_PAGE | PRESENT_WRITABLE) }
+    out
+}
+
+/// Null, code, data and task state segments, as each protocol wants them.
+priv fn gdt(p: Protocol) -> [u64; 4] {
+    match p {
+        // Flat 32-bit segments and the smallest valid task state segment.
+        .Pvh => [0, descriptor(0xc09b, 0xf_ffff), descriptor(0xc093, 0xf_ffff), descriptor(0x008b, 0x67)]
+        .Linux64 => [0, descriptor(0xa09b, 0xf_ffff), descriptor(0xc093, 0xf_ffff), descriptor(0x808b, 0xf_ffff)]
+    }
+}
+
+/// A segment descriptor with base 0.
+priv fn descriptor(flags: u64, limit: u64) -> u64 { flags << 40 | (limit >> 16) << 48 | (limit & 0xffff) }
+
+/// `struct kvm_segment` as three words, for entry `index` of the GDT.
+priv fn segment(entry: u64, index: u64) -> [u64; 3] {
+    let limit = (entry >> 48 & 0xf) << 16 | (entry & 0xffff)
+    // KVM wants the limit in bytes; a flag says it is in pages.
+    let bytes = if entry >> 55 & 1 == 1 { limit << 12 | 0xfff } else { limit }
+    // Type, present, privilege, default size, code or data, long, granularity.
+    let attributes = (entry >> 40 & 0xf)
+        | (entry >> 47 & 1) << 8
+        | (entry >> 45 & 3) << 16
+        | (entry >> 54 & 1) << 24
+        | (entry >> 44 & 1) << 32
+        | (entry >> 53 & 1) << 40
+        | (entry >> 55 & 1) << 48
+    // Then "available" and "unusable", both zero.
+    [0, bytes | (index * 8) << 32 | (attributes & 0xffff) << 48, attributes >> 16]
+}
+
+// Word indexes in `struct kvm_sregs`.
+pub const SREGS_WORDS: u64 = 39
+const SREGS_GDT: u64 = 24
+const SREGS_IDT: u64 = 26
+const SREGS_CR0: u64 = 28
+const SREGS_CR3: u64 = 30
+const SREGS_CR4: u64 = 31
+const SREGS_EFER: u64 = 33
+
+const CR0_PROTECTED: u64 = 1
+const CR0_EXTENSION: u64 = 1 << 4
+const CR0_PAGING: u64 = 1 << 31
+const CR4_PAE: u64 = 1 << 5
+const EFER_LONG: u64 = 1 << 8 | 1 << 10
+
+/// Turns the boot vCPU's `struct kvm_sregs`, given as words, into what the
+/// protocol asks for.
+pub fn enter_protocol(mut sregs: [u64], p: Protocol) requires sregs.len == SREGS_WORDS {
+    let table = gdt(p)
+    // CS, then DS, ES, FS, GS and SS, then TR.
+    for (at, index) in [(0u64, 1u64), (3, 2), (6, 2), (9, 2), (12, 2), (15, 2), (18, 3)] {
+        let s = segment(table[index], index)
+        for i in 0..3 { sregs[at + i] = s[i] }
+    }
+    sregs[SREGS_GDT] = GDT
+    sregs[SREGS_GDT + 1] = 31
+    sregs[SREGS_IDT] = IDT
+    sregs[SREGS_IDT + 1] = 7
+    match p {
+        .Pvh => {
+            sregs[SREGS_CR0] = CR0_PROTECTED | CR0_EXTENSION
+            sregs[SREGS_CR4] = 0
+        }
+        .Linux64 => {
+            sregs[SREGS_CR0] |= CR0_PROTECTED | CR0_PAGING
+            sregs[SREGS_CR3] = PML4
+            sregs[SREGS_CR4] |= CR4_PAE
+            sregs[SREGS_EFER] |= EFER_LONG
+        }
+    }
+}
+
+/// `struct kvm_regs` as words for the boot vCPU.
+pub fn boot_registers(entry: u64, p: Protocol) -> [u64; 18] {
+    let r: [u64; 18] = [0; 18]
+    r[16] = entry
+    // The bit of RFLAGS that is always set.
+    r[17] = 2
+    match p {
+        .Pvh => { r[1] = PVH_INFO }
+        .Linux64 => {
+            r[4] = ZERO_PAGE
+            r[6] = STACK
+            r[7] = STACK
+        }
+    }
+    r
+}
+
+priv fn words(values: [u64]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(values.len() * 8)
+    for v in values { out.push_u64_le(v) }
+    out.into_vec()
+}

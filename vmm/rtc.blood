@@ -1,0 +1,49 @@
+/// The PL031 real-time clock. It counts seconds and never interrupts, so its
+/// alarm registers only remember what the guest wrote.
+namespace vmm.rtc
+
+const ID_START: u64 = 0xfe0
+/// The PL031's peripheral and PrimeCell identification registers.
+const ID: [u8; 8] = [0x31, 0x10, 0x14, 0x00, 0x0d, 0xf0, 0x05, 0xb1]
+
+@derive(std.Json)
+pub struct Rtc {
+    /// What the guest's clock is ahead of the host's, modulo 2^32.
+    priv ahead: u32 = 0
+    priv set: u32 = 0
+    priv alarm: u32 = 0
+    priv mask: u32 = 0
+}
+
+pub fn Rtc.new() -> Rtc { Rtc {} }
+
+/// Reads register `at`; `now` is the host's time in seconds since 1970.
+pub fn Rtc.load(r: Rtc, at: u64, size: u8, now: u64) -> u64 {
+    if size != 4 { return 0 }
+    match at {
+        0x00 => seconds(now).wrapping_add(r.ahead).to_u64()
+        0x04 => r.alarm.to_u64()
+        0x08 => r.set.to_u64()
+        // Once running, the clock can't be stopped.
+        0x0c => 1
+        0x10 => r.mask.to_u64()
+        _ if at >= ID_START && at < 0x1000 && at % 4 == 0 => ID[(at - ID_START) / 4].to_u64()
+        _ => 0
+    }
+}
+
+pub fn Rtc.store(mut r: Rtc, at: u64, size: u8, value: u64, now: u64) {
+    if size != 4 { return }
+    let word = (value & 0xffff_ffff).to_u32()
+    match at {
+        0x04 => { r.alarm = word }
+        0x08 => {
+            r.set = word
+            r.ahead = word.wrapping_sub(seconds(now))
+        }
+        0x10 => { r.mask = word & 1 }
+        _ => {}
+    }
+}
+
+priv fn seconds(now: u64) -> u32 { (now & 0xffff_ffff).to_u32() }

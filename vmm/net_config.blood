@@ -1,0 +1,109 @@
+/// Network interfaces and rate limits, in Firecracker's JSON vocabulary.
+namespace vmm.config
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NetworkInterface {
+    pub iface_id: str
+    pub host_dev_name: str
+    pub guest_mac: Option<str> = .None
+    pub mtu: Option<u64> = .None
+    pub rx_rate_limiter: Option<RateLimiter> = .None
+    pub tx_rate_limiter: Option<RateLimiter> = .None
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+pub struct RateLimiter {
+    pub bandwidth: Option<TokenBucket> = .None
+    pub ops: Option<TokenBucket> = .None
+}
+
+@derive(std.Json, Copy)
+pub struct TokenBucket {
+    pub size: u64
+    pub one_time_burst: Option<u64> = .None
+    /// Milliseconds from empty to full.
+    pub refill_time: u64
+}
+
+/// The limits in force after `change` to `old`. A bucket that can't limit
+/// anything lifts the limit.
+pub fn updated(old: Option<RateLimiter>, change: Option<RateLimiter>) -> Option<RateLimiter> {
+    let was = old ?? RateLimiter {}
+    let new = change ?? RateLimiter {}
+    let l = RateLimiter { bandwidth: bucket(was.bandwidth, new.bandwidth), ops: bucket(was.ops, new.ops) }
+    if l.bandwidth is .None && l.ops is .None { .None } else { .Some(l) }
+}
+
+priv fn bucket(old: Option<TokenBucket>, change: Option<TokenBucket>) -> Option<TokenBucket> {
+    let b = change ?? old?
+    if b.size == 0 || b.refill_time == 0 { .None } else { .Some(b) }
+}
+
+@derive(Eq, Show)
+pub enum NetworkError { BadMac { mac: str }, MacInUse { mac: str }, BadMtu { mtu: u64 } }
+
+/// Adds `one` to `all`, replacing an interface with the same ID.
+pub fn add_interface(mut all: Vec<NetworkInterface>, move one: NetworkInterface) fails { NetworkError } {
+    if one.guest_mac is .Some(text) {
+        let mac = parse_mac(text)?
+        for other in all {
+            if other.iface_id == one.iface_id { continue }
+            if other.guest_mac is .Some(theirs) && parse_mac(theirs)? == mac {
+                fail NetworkError.MacInUse { mac: text.clone() }
+            }
+        }
+    }
+    if one.mtu is .Some(mtu) && (mtu < 68 || mtu > 65535) { fail NetworkError.BadMtu { mtu } }
+    let old = all.find_index { other => other.iface_id == one.iface_id }
+    if old is .Some(at) {
+        let last = all.len() - 1
+        all.swap(at, last)
+        all.truncate(last)
+    }
+    all.push(move one)
+}
+
+/// Six colon-separated pairs of hexadecimal digits.
+pub fn parse_mac(text: str) -> [u8; 6] fails { NetworkError } {
+    let mac: [u8; 6] = [0; 6]
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() != 17 { fail NetworkError.BadMac { mac: text.clone() } }
+    for i in 0..17u64 {
+        if i % 3 == 2 {
+            if bytes[i] != ':' { fail NetworkError.BadMac { mac: text.clone() } }
+            continue
+        }
+        let .Some(digit) = std.enc.hex_nibble(bytes[i]) else { fail NetworkError.BadMac { mac: text.clone() } }
+        mac[i / 3] = mac[i / 3] << 4 | digit
+    }
+    mac
+}
+
+@derive(Eq, Show)
+pub enum DriveError { SecondRoot }
+
+/// Adds `one` to `all`, replacing a drive with the same ID. The root drive goes
+/// first, so the guest finds it at `/dev/vda`.
+pub fn add_drive(mut all: Vec<Drive>, move one: Drive) fails { DriveError } {
+    let old = all.find_index { d => d.drive_id == one.drive_id }
+    let root = one.is_root_device
+    if root && !all.is_empty() && all[0].is_root_device && old != .Some(0) { fail DriveError.SecondRoot }
+    match old {
+        .Some(at) => {
+            all[at] = move one
+            if root { all.swap(0, at) }
+        }
+        .None => {
+            all.push(move one)
+            if root { for i in 1..all.len() { all.swap(0, i) } }
+        }
+    }
+}
+
+/// What the kernel command line says about the root drive.
+pub fn Drive.root_args(d: Drive) -> str {
+    let device = match d.partuuid { .Some(id) => "PARTUUID=$id", .None => "/dev/vda" }
+    "root=$device ${if d.is_read_only ?? false { "ro" } else { "rw" }}"
+}

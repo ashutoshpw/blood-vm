@@ -1,0 +1,259 @@
+/// The processor a guest sees: what KVM can offer, adjusted as Firecracker
+/// does so that the topology is the VM's own and nothing half-supported shows.
+///
+/// Firecracker executes CPUID for a few host leaves. KVM reports the same
+/// values for those, so this needs nothing but KVM's table.
+namespace vmm.x86
+
+@derive(Copy, Eq, Show)
+pub enum CpuidError {
+    /// Neither Intel nor AMD made the host's processor.
+    UnknownVendor
+    MissingLeaf { function: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Vendor { Intel, Amd }
+
+/// One answer of the CPUID instruction, like `struct kvm_cpuid_entry2`.
+@derive(Copy, Eq, Show)
+pub struct Leaf {
+    pub function: u32
+    pub index: u32 = 0
+    /// 1 if `index` matters.
+    pub flags: u32 = 0
+    pub eax: u32 = 0
+    pub ebx: u32 = 0
+    pub ecx: u32 = 0
+    pub edx: u32 = 0
+}
+
+const INDEXED: u32 = 1
+const LEAF_WORDS: u64 = 5
+/// Firecracker's limit on vCPUs, which sizes the topology's core level.
+const MAX_CPUS_LOG2: u32 = 5
+
+pub struct Cpuid { pub leaves: Vec<Leaf> }
+
+/// Reads `struct kvm_cpuid2`, given as words.
+pub fn Cpuid.from_words(words: [u64]) -> Cpuid {
+    let leaves: Vec<Leaf> = []
+    let count = std.num.min(words[0] & 0xffff_ffff, (words.len() - 1) / LEAF_WORDS)
+    for i in 0..count {
+        let w = words[1 + i * LEAF_WORDS..]
+        leaves.push(Leaf {
+            function: low(w[0]), index: high(w[0]), flags: low(w[1])
+            eax: high(w[1]), ebx: low(w[2]), ecx: high(w[2]), edx: low(w[3])
+        })
+    }
+    Cpuid { leaves }
+}
+
+pub fn Cpuid.to_words(c: Cpuid) -> Vec<u64> {
+    let out: Vec<u64> = [c.leaves.len()]
+    for l in c.leaves {
+        out.push(l.function.to_u64() | l.index.to_u64() << 32)
+        out.push(l.flags.to_u64() | l.eax.to_u64() << 32)
+        out.push(l.ebx.to_u64() | l.ecx.to_u64() << 32)
+        out.push(l.edx.to_u64())
+        out.push(0)
+    }
+    out
+}
+
+pub fn Cpuid.vendor(c: Cpuid) -> Vendor fails { CpuidError } {
+    let l = c.leaves[c.need(0, 0)?]
+    // The name is in EBX, EDX, ECX: "GenuineIntel" or "AuthenticAMD".
+    match (l.ebx, l.edx, l.ecx) {
+        (0x756e_6547, 0x4965_6e69, 0x6c65_746e) => .Intel
+        (0x6874_7541, 0x6974_6e65, 0x444d_4163) => .Amd
+        _ => fail .UnknownVendor
+    }
+}
+
+/// Turns KVM's table into that of vCPU `cpu` of `cpus`. With `smt`, vCPUs 2n
+/// and 2n + 1 are threads of one core.
+pub fn Cpuid.adjust(mut c: Cpuid, cpu: u32, cpus: u32, smt: bool) fails { CpuidError } {
+    let thread_bits: u32 = if smt && cpus > 1 { 1 } else { 0 }
+    let threads = 1u32 << thread_bits
+    let vendor = c.vendor()?
+    c.adjust_features(cpu, cpus)?
+    c.adjust_topology(cpu, cpus, thread_bits)
+    match vendor {
+        .Intel => c.adjust_intel(cpus, threads)?
+        .Amd => c.adjust_amd(cpu, cpus, threads)?
+    }
+}
+
+priv fn Cpuid.adjust_features(mut c: Cpuid, cpu: u32, cpus: u32) fails { CpuidError } {
+    let one = c.need(1, 0)?
+    // Cache lines of 8 * 8 bytes, room for APIC IDs in the package, and this one's.
+    let ids: u32 = 1
+    while ids < cpus { ids *= 2 }
+    c.leaves[one].ebx = c.leaves[one].ebx & 0xff | 8 << 8 | ids << 16 | cpu << 24
+    // No nested virtualization (5) or performance capabilities (15), but a TSC
+    // deadline timer (24), which KVM emulates, and a hypervisor (31).
+    c.leaves[one].ecx = c.leaves[one].ecx & ~(1 << 5 | 1 << 15) | 1 << 24 | 1 << 31
+    // Whether EBX says how many threads there are.
+    c.leaves[one].edx = with_bits(c.leaves[one].edx, 28, 1, if cpus > 1 { 1 } else { 0 })
+    // AMD's nested virtualization.
+    if c.find(0x8000_0001, 0) is .Some(i) { c.leaves[i].ecx &= ~(1 << 2) }
+
+    let _ = c.need(0x8000_0005, 0)?
+    let l2 = c.need(0x8000_0006, 0)?
+    c.leaves[l2].edx &= ~0x3_0000
+}
+
+/// Leaf 0xb: a level of threads, then one of cores.
+priv fn Cpuid.adjust_topology(mut c: Cpuid, cpu: u32, cpus: u32, thread_bits: u32) {
+    // KVM stopped reporting the core level in Linux 6.2.
+    if c.find(0xb, 1) is .None { c.leaves.push(Leaf { function: 0xb, index: 1 }) }
+    let index: u32 = 0
+    while c.find(0xb, index) is .Some(i) {
+        let (eax, ebx, kind) = match index {
+            0 => (thread_bits, 1 << thread_bits, 1u32)
+            1 => (MAX_CPUS_LOG2, cpus, 2u32)
+            _ => (0u32, 0u32, 0u32)
+        }
+        c.leaves[i] = Leaf { function: 0xb, index, flags: INDEXED, eax, ebx, ecx: kind << 8 | index, edx: cpu }
+        index += 1
+    }
+}
+
+priv fn Cpuid.adjust_intel(mut c: Cpuid, cpus: u32, threads: u32) fails { CpuidError } {
+    for i in 0..c.leaves.len() {
+        let l = c.leaves[i]
+        if l.function != 4 || l.eax | l.ebx | l.ecx | l.edx == 0 { continue }
+        c.leaves[i].eax = with_bits(share_cache(l.eax, cpus, threads), 26, 6, cpus / threads - 1)
+    }
+    // No turbo, no energy preference.
+    let power = c.need(6, 0)?
+    c.leaves[power].eax &= ~(1 << 1)
+    c.leaves[power].ecx &= ~(1 << 3)
+    let extended = c.need(7, 0)?
+    // Bits that announce a missing feature must be passed on: x87 exception
+    // pointers (6) and FPU CS and DS (13).
+    c.leaves[extended].ebx |= 1 << 6 | 1 << 13
+    // UMWAIT would let a guest put the physical processor to sleep.
+    c.leaves[extended].ecx &= ~(1 << 5)
+    let counters = c.need(0xa, 0)?
+    c.leaves[counters] = Leaf { function: 0xa, flags: c.leaves[counters].flags }
+    if c.find(0x1f, 0) is .Some(_) { c.copy_topology() }
+    let name = brand(c)?
+    c.set_brand(intel_brand(name))?
+}
+
+/// Leaf 0x1f extends leaf 0xb, and has nothing to add here.
+priv fn Cpuid.copy_topology(mut c: Cpuid) {
+    let index: u32 = 0
+    while c.find(0xb, index) is .Some(from) {
+        let copy = Leaf { function: 0x1f, ..c.leaves[from] }
+        match c.find(0x1f, index) {
+            .Some(to) => { c.leaves[to] = copy }
+            .None => c.leaves.push(copy)
+        }
+        index += 1
+    }
+}
+
+priv fn Cpuid.adjust_amd(mut c: Cpuid, cpu: u32, cpus: u32, threads: u32) fails { CpuidError } {
+    // IA32_ARCH_CAPABILITIES is Intel's, whatever KVM says.
+    let extended = c.need(7, 0)?
+    c.leaves[extended].edx &= ~(1 << 29)
+    let features = c.need(0x8000_0001, 0)?
+    // Topology leaves, but no performance counters.
+    c.leaves[features].ecx = c.leaves[features].ecx & ~(1 << 23 | 1 << 24 | 1 << 28) | 1 << 22
+    // Nested virtualization and performance monitoring: off.
+    for function in [0x8000_000au32, 0x8000_0022] {
+        if c.find(function, 0) is .Some(i) { c.leaves[i] = Leaf { function, flags: c.leaves[i].flags } }
+    }
+    let sizes = c.need(0x8000_0008, 0)?
+    // APIC IDs have seven bits; then the number of threads, less one.
+    c.leaves[sizes].ecx = with_bits(with_bits(c.leaves[sizes].ecx, 12, 4, 7), 0, 8, cpus - 1)
+    for i in 0..c.leaves.len() {
+        if c.leaves[i].function == 0x8000_001d { c.leaves[i].eax = share_cache(c.leaves[i].eax, cpus, threads) }
+    }
+    // One node, and this vCPU's core.
+    let place = Leaf { function: 0x8000_001e, eax: cpu, ebx: (threads - 1) << 8 | cpu / threads }
+    match c.find(0x8000_001e, 0) {
+        .Some(i) => { c.leaves[i] = place }
+        .None => c.leaves.push(place)
+    }
+    c.set_brand(b"AMD EPYC")?
+}
+
+/// Sets how many threads share the cache that `eax` describes: a core's for
+/// levels 1 and 2, everyone for level 3.
+priv fn share_cache(eax: u32, cpus: u32, threads: u32) -> u32 {
+    match eax >> 5 & 7 {
+        1 | 2 => with_bits(eax, 14, 12, threads - 1)
+        3 => with_bits(eax, 14, 12, cpus - 1)
+        _ => eax
+    }
+}
+
+const BRAND_SIZE: u64 = 48
+
+/// The host's processor name, NULs included.
+priv fn brand(c: Cpuid) -> Vec<u8> fails { CpuidError } {
+    let out = std.bytes.Bytes.with_capacity(BRAND_SIZE)
+    for function in [0x8000_0002u32, 0x8000_0003, 0x8000_0004] {
+        let l = c.leaves[c.need(function, 0)?]
+        for r in [l.eax, l.ebx, l.ecx, l.edx] { out.push_u32_le(r) }
+    }
+    out.into_vec()
+}
+
+priv fn Cpuid.set_brand(mut c: Cpuid, name: [u8]) fails { CpuidError } {
+    let text = std.bytes.Bytes.zeroed(BRAND_SIZE)
+    text.copy_from_slice(0, name, 0, name.len())
+    let t = text.view_of()
+    for n in 0..3u64 {
+        let i = c.need(0x8000_0002 + n.to_u32(), 0)?
+        c.leaves[i].eax = std.bytes.load_u32_le(t, n * 16)
+        c.leaves[i].ebx = std.bytes.load_u32_le(t, n * 16 + 4)
+        c.leaves[i].ecx = std.bytes.load_u32_le(t, n * 16 + 8)
+        c.leaves[i].edx = std.bytes.load_u32_le(t, n * 16 + 12)
+    }
+}
+
+/// A generic name that keeps the host's frequency, which `host` ends with, as
+/// in "Intel(R) Xeon(R) Platinum 8275CL CPU @ 3.00GHz".
+priv fn intel_brand(host: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Intel(R) Xeon(R) Processor")
+    for unit in 0..host.len() - 2 {
+        let c = host[unit]
+        if (c != 'T' && c != 'G' && c != 'M') || host[unit + 1] != 'H' || host[unit + 2] != 'z' { continue }
+        let from = unit
+        while from > 0 && (host[from - 1] == '.' || (host[from - 1] >= '0' && host[from - 1] <= '9')) { from -= 1 }
+        // The space before the number comes along.
+        if from == 0 || host[from - 1] != ' ' { break }
+        // Like Firecracker, count the padding: a short name loses its frequency.
+        if out.len() + 2 + (host.len() - from + 1) > BRAND_SIZE { break }
+        out.push_str(" @")
+        out.push_bytes(host[from - 1..])
+        break
+    }
+    out.into_vec()
+}
+
+/// `x` with `width` bits from bit `at` on replaced by `value`.
+priv fn with_bits(x: u32, at: u32, width: u32, value: u32) -> u32 {
+    let mask = (1u32 << width) - 1
+    x & ~(mask << at) | (value & mask) << at
+}
+
+fn Cpuid.find(c: Cpuid, function: u32, index: u32) -> Option<u64> {
+    for i in 0..c.leaves.len() {
+        if c.leaves[i].function == function && c.leaves[i].index == index { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Cpuid.need(c: Cpuid, function: u32, index: u32) -> u64 fails { CpuidError } {
+    c.find(function, index) ?? fail CpuidError.MissingLeaf { function }
+}
+
+priv fn low(w: u64) -> u32 { (w & 0xffff_ffff).to_u32() }
+priv fn high(w: u64) -> u32 { (w >> 32).to_u32() }

@@ -1,0 +1,96 @@
+/// Operations on the metadata tree. An object in a tree built here has its keys
+/// sorted and unique, which is the order Firecracker writes them in.
+namespace vmm.mmds
+
+/// Sorts the keys of every object in `v`. The last of several equal keys wins.
+priv fn sorted(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let members = std.BTreeMap.new<str, std.json.Value>()
+            for i in 0..keys.len() { members.insert(keys[i].clone(), sorted(values[i])) }
+            object(move members)
+        }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(sorted(items[i])) }
+            .List { items: out }
+        }
+        _ => v.clone()
+    }
+}
+
+/// Applies the JSON merge patch `patch` (RFC 7396) to `target`.
+priv fn merged(target: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = patch else { return sorted(patch) }
+    let members = std.BTreeMap.new<str, std.json.Value>()
+    if target is .Object { keys: old, values: kept } {
+        for i in 0..old.len() { members.insert(old[i].clone(), kept[i].clone()) }
+    }
+    for i in 0..keys.len() {
+        if values[i].is_null() {
+            let _ = members.remove(keys[i])
+        } else {
+            let was = members.remove(keys[i]) ?? std.json.Value.Null
+            members.insert(keys[i].clone(), merged(was, values[i]))
+        }
+    }
+    object(move members)
+}
+
+priv fn object(move members: std.BTreeMap<str, std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    while members.pop_first() is .Some((key, value)) {
+        out.keys.push(key)
+        out.values.push(value)
+    }
+    out.finish()
+}
+
+/// Finds what `path` names in `tree`, as a JSON pointer (RFC 6901).
+priv fn find(tree: std.json.Value, path: str) -> Option<view std.json.Value> from { tree } {
+    if path.is_empty() { return .Some(tree) }
+    if !path.starts_with("/") { return .None }
+    let at: view std.json.Value = tree
+    let steps = path.split("/")
+    for i in 1..steps.len() { at = child(at, steps[i])? }
+    .Some(at)
+}
+
+priv fn child(node: std.json.Value, step: str) -> Option<view std.json.Value> from { node } {
+    let key = step.replace("~1", "/").replace("~0", "~")
+    match node {
+        .List { .. } => node.at_view(index(key)?)
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return .Some(values[i]) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// An array index: decimal digits without a leading zero.
+priv fn index(text: str) -> Option<u64> {
+    if text.len() > 1 && text.starts_with("0") || text.starts_with("+") { return .None }
+    (try std.num.parse_u64(text)).ok()
+}
+
+/// Formats `v` as EC2's metadata service would: a string as it is, an object as
+/// one key per line with a slash after each that has children. Nothing else has
+/// such a form.
+priv fn imds(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        .Object { keys, values } => {
+            let out = ""
+            for i in 0..keys.len() {
+                if i > 0 { out.push("\n") }
+                out.push(keys[i])
+                if values[i].is_object() { out.push("/") }
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}

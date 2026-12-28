@@ -1,0 +1,111 @@
+/// Requests for devices and features. BloodVM lacks some, but all requests are
+/// read and checked; `bloodvm/pending.blood` answers those for what is missing.
+namespace vmm.api
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct BalloonSize { pub amount_mib: u32 }
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct BalloonInterval { pub stats_polling_interval_s: u16 }
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct HintingStart { pub acknowledge_on_stop: bool = true }
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Vsock {
+    @std.Json(omit_empty) pub vsock_id: Option<str> = .None
+    pub guest_cid: u32
+    pub uds_path: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PmemUpdate {
+    pub id: str
+    pub rate_limiter: Option<vmm.config.RateLimiter> = .None
+}
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct MemorySize { pub requested_size_mib: u32 }
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum SnapshotType { Diff, Full }
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct CreateSnapshot {
+    pub snapshot_type: SnapshotType = .Full
+    pub snapshot_path: str
+    pub mem_file_path: str
+    pub sync_snapshot_files: bool = true
+}
+
+/// Not in Firecracker: copies the memory of a running VM, so that a `Diff` to the
+/// same file completes the snapshot with a short pause.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct PrepareSnapshot {
+    pub mem_file_path: str
+    pub sync_snapshot_files: bool = true
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum MemoryBackendType { File, Uffd, SharedMemfd }
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct MemoryBackend { pub backend_path: str, pub backend_type: MemoryBackendType }
+
+@derive(std.Json, Eq, Show)
+pub struct NetworkOverride { pub iface_id: str, pub host_dev_name: str }
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct DriveOverride { pub drive_id: str, pub path_on_host: str }
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct PmemOverride { pub id: str, pub path_on_host: str }
+
+@derive(std.Json, Eq, Show)
+pub struct VsockOverride { pub uds_path: str }
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum SnapshotPages { Snapshot, None, Transparent, @std.Json(rename: "2M") Huge2M }
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct LoadSnapshot {
+    pub snapshot_path: str
+    pub mem_file_path: Option<str> = .None
+    pub mem_backend: Option<MemoryBackend> = .None
+    pub enable_diff_snapshots: bool = false
+    pub track_dirty_pages: bool = false
+    pub resume_vm: bool = false
+    pub network_overrides: Vec<NetworkOverride> = []
+    pub vsock_override: Option<VsockOverride> = .None
+    pub drive_overrides: Vec<DriveOverride> = []
+    pub pmem_overrides: Vec<PmemOverride> = []
+    pub clock_realtime: bool = false
+    pub huge_pages: SnapshotPages = .Snapshot
+    /// Not in Firecracker: a list from `PUT /snapshot/working-set`.
+    pub working_set_path: Option<str> = .None
+}
+
+/// Where the memory is, whichever field said so.
+pub fn LoadSnapshot.backend(p: LoadSnapshot) -> MemoryBackend {
+    match p.mem_backend {
+        .Some(b) => b.clone()
+        .None => MemoryBackend { backend_path: (p.mem_file_path ?? "").clone(), backend_type: .File }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Hotpluggable { Drive, Pmem, Network }
+
+/// The error for something Firecracker has and BloodVM doesn't have yet.
+pub fn not_built(what: str) -> Refused { Refused { why: "BloodVM does not support $what yet." } }

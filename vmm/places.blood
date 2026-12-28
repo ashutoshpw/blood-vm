@@ -1,0 +1,49 @@
+/// Where an architecture puts the devices that the board serves.
+namespace vmm
+
+@derive(Copy, Eq, Show)
+pub struct Places {
+    /// The boot timer and the devices up to the virtio slots; see `bloodvm.Platform`.
+    pub boot_timer: u64
+    /// The UART's registers. On x86 they are I/O ports; see `vmm.x86.PORTS`.
+    pub serial: u64
+    pub serial_irq: u32
+    /// The first virtio slot and its interrupt line. The others follow it.
+    pub virtio: u64
+    pub virtio_irq: u32
+    /// How many virtio slots have an interrupt line.
+    pub slots: u64
+}
+
+/// A range of guest addresses.
+@derive(Copy, Eq, Show)
+pub struct Range { pub at: u64, pub len: u64 }
+
+/// Where `size` bytes of RAM go.
+pub fn Places.ram(p: Places, size: u64) -> Vec<Range> {
+    if p == Places.x86() { vmm.x86.ram(size) } else { [Range { at: vmm.layout.DRAM_START, len: size }] }
+}
+
+pub fn Places.arm64() -> Places {
+    Places {
+        boot_timer: vmm.layout.BOOT_TIMER
+        serial: vmm.layout.SERIAL
+        serial_irq: vmm.layout.SERIAL_IRQ
+        virtio: vmm.layout.VIRTIO_START
+        virtio_irq: vmm.layout.VIRTIO_IRQ
+        slots: 92
+    }
+}
+
+pub fn Places.x86() -> Places {
+    Places {
+        // Nothing else lies below the virtio slots here.
+        boot_timer: vmm.x86.HOLE32_START
+        serial: vmm.x86.PORTS + vmm.x86.COM1
+        serial_irq: vmm.x86.COM1_IRQ
+        virtio: vmm.x86.VIRTIO_START
+        virtio_irq: vmm.x86.FIRST_IRQ
+        // The last two lines are for `vmm.x86.AcpiDevices.after`.
+        slots: (vmm.x86.LAST_IRQ - vmm.x86.FIRST_IRQ - 1).to_u64()
+    }
+}

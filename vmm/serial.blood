@@ -1,0 +1,110 @@
+/// A 16550A UART. Output leaves at once, so the transmitter is always empty.
+namespace vmm.serial
+
+/// Room for typed input. A real FIFO has 16 bytes, but the guest can't tell.
+const FIFO_SIZE: u64 = 4096
+
+const IER_RX: u8 = 0x01
+const IER_TX: u8 = 0x02
+const IIR_NONE: u8 = 0x01
+const IIR_TX: u8 = 0x02
+const IIR_RX: u8 = 0x04
+const IIR_FIFO: u8 = 0xc0
+const LCR_DLAB: u8 = 0x80
+const LSR_DATA: u8 = 0x01
+const LSR_IDLE: u8 = 0x60
+const MCR_LOOP: u8 = 0x10
+/// Carrier detect, data set ready and clear to send.
+const MSR_READY: u8 = 0xb0
+
+pub struct Uart {
+    priv ier: u8 = 0
+    priv lcr: u8 = 0x03
+    priv mcr: u8 = 0x08
+    priv scratch: u8 = 0
+    priv divisor: u16 = 12
+    priv tx_pending: bool = false
+    priv input: std.VecDeque<u8> = std.VecDeque.new()
+}
+
+pub fn Uart.new() -> Uart { Uart {} }
+
+/// Handles a store to register `at`. Returns the byte to transmit, if any.
+pub fn Uart.write(mut u: Uart, at: u64, value: u8, line: u32) -> Option<u8> needs { vmm.Irq } {
+    let latch = u.lcr & LCR_DLAB != 0
+    match at {
+        0 if latch => { u.divisor = (u.divisor & 0xff00) | value.to_u16() }
+        1 if latch => { u.divisor = (u.divisor & 0x00ff) | (value.to_u16() << 8) }
+        0 => {
+            if u.mcr & MCR_LOOP != 0 {
+                if u.input.len() < FIFO_SIZE { u.input.push_back(value) }
+                u.signal_rx(line)
+                return .None
+            }
+            u.signal_tx(line)
+            return .Some(value)
+        }
+        1 => {
+            let fresh = value & ~u.ier
+            u.ier = value & 0x0f
+            // Enabling the transmit interrupt reports the empty transmitter.
+            if fresh & IER_TX != 0 { u.signal_tx(line) }
+            if fresh & IER_RX != 0 && !u.input.is_empty() { vmm.Irq.raise(line) }
+        }
+        3 => { u.lcr = value }
+        4 => { u.mcr = value }
+        7 => { u.scratch = value }
+        _ => {}
+    }
+    .None
+}
+
+pub fn Uart.read(mut u: Uart, at: u64, line: u32) -> u8 needs { vmm.Irq } {
+    let latch = u.lcr & LCR_DLAB != 0
+    match at {
+        0 if latch => (u.divisor & 0xff).to_u8()
+        1 if latch => (u.divisor >> 8).to_u8()
+        0 => {
+            let byte = u.input.pop_front() ?? 0
+            if !u.input.is_empty() { u.signal_rx(line) }
+            byte
+        }
+        1 => u.ier
+        2 => {
+            if u.ier & IER_RX != 0 && !u.input.is_empty() { return IIR_FIFO | IIR_RX }
+            if u.tx_pending {
+                u.tx_pending = false
+                return IIR_FIFO | IIR_TX
+            }
+            IIR_FIFO | IIR_NONE
+        }
+        3 => u.lcr
+        4 => u.mcr
+        5 => if u.input.is_empty() { LSR_IDLE } else { LSR_IDLE | LSR_DATA }
+        6 => if u.mcr & MCR_LOOP != 0 { (u.mcr & 0x0c) << 4 | (u.mcr & 0x02) << 3 | (u.mcr & 0x01) << 5 } else { MSR_READY }
+        7 => u.scratch
+        _ => 0
+    }
+}
+
+/// How many more input bytes fit.
+pub fn Uart.room(u: Uart) -> u64 { FIFO_SIZE - u.input.len() }
+
+/// Queues typed input for the guest and returns how much was taken.
+pub fn Uart.type_in(mut u: Uart, data: [u8], line: u32) -> u64 needs { vmm.Irq } {
+    let taken = std.num.min(data.len(), u.room())
+    for i in 0..taken { u.input.push_back(data[i]) }
+    if taken > 0 { u.signal_rx(line) }
+    taken
+}
+
+priv fn Uart.signal_rx(u: Uart, line: u32) needs { vmm.Irq } {
+    if u.ier & IER_RX != 0 { vmm.Irq.raise(line) }
+}
+
+priv fn Uart.signal_tx(mut u: Uart, line: u32) needs { vmm.Irq } {
+    if u.ier & IER_TX != 0 {
+        u.tx_pending = true
+        vmm.Irq.raise(line)
+    }
+}

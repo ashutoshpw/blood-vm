@@ -1,0 +1,196 @@
+/// The machine a user asks for, in Firecracker's JSON vocabulary.
+namespace vmm.config
+
+/// Everything `--config-file` may hold, in the order `GET /vm/config` shows it.
+@derive(std.Json)
+pub struct Config {
+    pub balloon: Option<vmm.balloon.Config> = .None
+    pub drives: Vec<Drive>
+    @std.Json(rename: "boot-source") pub boot_source: Option<BootSource> = .None
+    @std.Json(rename: "cpu-config") pub cpu_config: Option<std.json.Value> = .None
+    pub logger: Option<Logger> = .None
+    @std.Json(rename: "machine-config") pub machine: Machine = Machine {}
+    pub metrics: Option<Metrics> = .None
+    @std.Json(rename: "mmds-config") pub mmds: Option<vmm.mmds.Config> = .None
+    @std.Json(rename: "network-interfaces") pub network: Vec<NetworkInterface> = []
+    pub vsock: Option<vmm.api.Vsock> = .None
+    pub entropy: Option<Entropy> = .None
+    pub pmem: Vec<vmm.pmem.Config> = []
+    @std.Json(rename: "memory-hotplug") pub memory_hotplug: Option<vmm.hotplug.Config> = .None
+    @std.Json(rename: "device-passthrough") pub passthrough: Vec<std.json.Value> = []
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct BootSource {
+    pub kernel_image_path: str
+    pub initrd_path: Option<str> = .None
+    pub boot_args: Option<str> = .None
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum CacheType { Unsafe, Writeback }
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum IoEngine { Sync, Async }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Drive {
+    pub drive_id: str
+    pub partuuid: Option<str> = .None
+    pub is_root_device: bool
+    pub cache_type: CacheType = .Unsafe
+    pub is_read_only: Option<bool> = .None
+    pub discard: bool = false
+    pub num_queues: Option<u16> = .None
+    pub path_on_host: Option<str> = .None
+    pub rate_limiter: Option<RateLimiter> = .None
+    pub io_engine: IoEngine = .Sync
+    pub blk_size: u32 = 512
+    pub topology: Topology = Topology {}
+    pub socket: Option<str> = .None
+}
+
+/// Hints about the storage behind a drive.
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Topology {
+    pub physical_block_exp: u8 = 0
+    pub alignment_offset: u8 = 0
+    pub min_io_size: u16 = 0
+    pub opt_io_size: u32 = 128
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum HugePages { None, Transparent, @std.Json(rename: "2M") Huge2M }
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Machine {
+    pub vcpu_count: u16 = 1
+    pub mem_size_mib: u64 = 128
+    pub smt: bool = false
+    pub track_dirty_pages: bool = false
+    pub huge_pages: HugePages = .None
+    pub pcie_hotplug_ports: u8 = 0
+}
+
+/// The part of a configuration file that takes over a `PUT /machine-config`.
+/// `Config` holds the result, so it can't tell what was left out or unknown.
+@derive(std.Json)
+pub struct MachineSection { @std.Json(rename: "machine-config") pub machine: Option<MachineUpdate> = .None }
+
+/// A change to the machine. What `PUT` leaves out returns to its default, what
+/// `PATCH` leaves out stays.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct MachineUpdate {
+    pub vcpu_count: Option<u16> = .None
+    pub mem_size_mib: Option<u64> = .None
+    pub smt: Option<bool> = .None
+    pub cpu_template: Option<str> = .None
+    pub track_dirty_pages: Option<bool> = .None
+    pub huge_pages: Option<HugePages> = .None
+    pub pcie_hotplug_ports: Option<u8> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Entropy { pub rate_limiter: Option<RateLimiter> = .None }
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Logger {
+    pub log_path: Option<str> = .None
+    pub level: Option<str> = .None
+    pub show_level: Option<bool> = .None
+    pub show_log_origin: Option<bool> = .None
+    pub module: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Metrics {
+    pub metrics_path: str
+    pub emit_id: bool = false
+    pub properties: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Serial {
+    pub serial_out_path: Option<str> = .None
+    pub rate_limiter: Option<TokenBucket> = .None
+}
+
+/// The largest guest, in MiB. Its memory ends before the address space for
+/// hotplugged memory starts.
+const MEM_MAX_MIB: u64 = 255 * 1024 * 1024
+/// On x86-64 Firecracker only leaves room for the holes: whether the host has the
+/// memory shows at the start.
+const X86_MEM_MAX_MIB: u64 = (1 << 44) - 769 * 1024 - 1
+
+/// Applies `u` on top of `m`.
+pub fn Machine.update(m: Machine, u: MachineUpdate) -> Machine fails { vmm.api.Refused } {
+    let new = Machine {
+        vcpu_count: u.vcpu_count ?? m.vcpu_count
+        mem_size_mib: u.mem_size_mib ?? m.mem_size_mib
+        smt: u.smt ?? m.smt
+        track_dirty_pages: u.track_dirty_pages ?? m.track_dirty_pages
+        huge_pages: u.huge_pages ?? m.huge_pages
+        pcie_hotplug_ports: u.pcie_hotplug_ports ?? m.pcie_hotplug_ports
+    }
+    let cpus = new.check_cpus(std.os.host_cpu())
+    let most = if std.os.host_cpu() is .X86_64 { X86_MEM_MAX_MIB } else { MEM_MAX_MIB }
+    let why = if !cpus.is_empty() {
+        cpus
+    } else if new.mem_size_mib == 0 || new.mem_size_mib > most || new.huge_pages != .None && new.mem_size_mib % 2 != 0 {
+        "The memory size (MiB) is either 0, not a multiple of the configured page size, or exceeds the architectural maximum."
+    } else if new.pcie_hotplug_ports != 0 {
+        "PCIe hot-plug ports require `--enable-pci`."
+    } else {
+        ""
+    }
+    if !why.is_empty() { fail vmm.api.Refused { why: "Machine config error: $why" } }
+    if u.cpu_template is .Some(name) && name != "None" { fail vmm.api.not_built("cpu_template") }
+    new
+}
+
+/// Why a host of architecture `arch` can't give the guest these vCPUs, or nothing.
+fn Machine.check_cpus(m: Machine, arch: std.os.CpuArch) -> str {
+    if m.smt && !(arch is .X86_64) {
+        "Enabling simultaneous multithreading is not supported on aarch64."
+    } else if m.vcpu_count == 0 || m.smt && m.vcpu_count > 1 && m.vcpu_count % 2 == 1 {
+        "The number of vCPUs must be greater than 0 and must be 1 or an even number if SMT is enabled."
+    } else {
+        ""
+    }
+}
+
+/// Refuses what this drive asks for that BloodVM would otherwise silently ignore.
+pub fn Drive.check(d: Drive) fails { vmm.api.Refused } {
+    if d.socket is .Some(_) { fail vmm.api.not_built("a vhost-user drive") }
+    if d.path_on_host is .None { fail vmm.api.Refused { why: "Drive config error: Unable to create the virtio block device: Invalid block config." } }
+    if d.discard { fail vmm.api.not_built("discard") }
+    if (d.num_queues ?? 1) != 1 { fail vmm.api.not_built("num_queues") }
+    if d.io_engine == .Async { fail vmm.api.not_built("the Async io_engine") }
+    if d.blk_size != 512 || d.topology != (Topology {}) { fail vmm.api.not_built("blk_size and topology") }
+}
+
+/// Adds a drive the way `PUT /drives/{id}` does.
+pub fn Config.set_drive(mut c: Config, move d: Drive) fails { vmm.api.Refused } {
+    d.check()?
+    d.is_read_only = .Some(d.is_read_only ?? false)
+    try { add_drive(mut c.drives, move d)? } catch {
+        DriveError.SecondRoot => fail vmm.api.Refused { why: "Drive config error: A root block device already exists!" }
+    }
+}
+
+/// The answer to `GET /vm/config`. Firecracker never reports the logger and metrics.
+pub fn Config.describe(c: Config) -> str {
+    let shown = c.clone()
+    shown.boot_source = .Some(match c.boot_source { .Some(b) => b.clone(), .None => BootSource { kernel_image_path: "" } })
+    shown.logger = .None
+    shown.metrics = .None
+    std.json.encode(shown)
+}

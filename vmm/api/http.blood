@@ -1,0 +1,172 @@
+/// The part of HTTP/1.1 Firecracker's API speaks. Everything a client sends is
+/// bounded: one line by `LINE_MAX`, all headers by `HEAD_MAX`, the body by a limit
+/// the user sets.
+namespace vmm.api
+
+pub const DEFAULT_BODY_LIMIT: u64 = 51200
+const LINE_MAX: u64 = 1024
+const HEAD_MAX: u64 = 16384
+
+@derive(Copy, Eq, Show)
+pub enum Method { Get, Put, Patch, Delete }
+
+@derive(Eq, Show)
+pub struct Request {
+    pub method: Method
+    /// The path without scheme and host.
+    pub path: str
+    /// Empty if there is none.
+    pub body: Vec<u8>
+}
+
+/// What a connection's unread bytes hold.
+@derive(Eq, Show)
+pub enum Progress {
+    /// More has to come. `expects` if the client waits for permission to send the body.
+    Partial { expects: bool }
+    /// A request in the first `used` bytes.
+    Whole { request: Request, used: u64, expects: bool }
+}
+
+/// The bytes aren't a request this server takes. What follows can't be trusted either.
+@derive(Eq, Show)
+pub struct NotHttp { pub why: str }
+
+/// Reads the first request in `bytes`.
+pub fn read_request(bytes: [u8], body_limit: u64) -> Progress fails { NotHttp } {
+    let end = match line_end(bytes, 0) {
+        .Some(at) if at <= LINE_MAX => at
+        .None if bytes.len() < LINE_MAX => return .Partial { expects: false }
+        _ => fail invalid()
+    }
+    let (method, path) = request_line(text(bytes[0..end])?)?
+    let at = end + 2
+    let length: u64 = 0
+    let expects = false
+    loop {
+        if at > HEAD_MAX { fail invalid() }
+        let stop = match line_end(bytes, at) {
+            .Some(stop) if stop - at <= LINE_MAX => stop
+            .None if bytes.len() - at < LINE_MAX => return .Partial { expects: false }
+            _ => fail NotHttp { why: "Invalid header. Reason: Invalid content length. Header: ${text(bytes[at..at + LINE_MAX])?}" }
+        }
+        let line = text(bytes[at..stop])?
+        at = stop + 2
+        if line.is_empty() { break }
+        let .Ok(header) = try line.split_once(":") else {
+            fail NotHttp { why: "Invalid header. Reason: Header is incorrectly formatted. Key: $line" }
+        }
+        let value = header.after
+        match header.before.trim().lower() {
+            "content-length" => { length = content_length(value)? }
+            // A body of unknown length would be read as the next request.
+            "transfer-encoding" if value.lower().contains("chunked") => fail invalid()
+            "expect" if value.trim() == "100-continue" => { expects = true }
+            "accept-encoding" => check_encoding(value)?
+            _ => {}
+        }
+    }
+    if length > body_limit {
+        fail NotHttp { why: "Request payload with size $length is larger than the limit of $body_limit allowed by server." }
+    }
+    if bytes.len() - at < length { return .Partial { expects } }
+    let request = Request { method, path: path.clone(), body: bytes[at..at + length].to_vec() }
+    .Whole { request, used: at + length, expects }
+}
+
+priv fn invalid() -> NotHttp { NotHttp { why: "Invalid request." } }
+
+priv fn text(bytes: [u8]) -> str fails { NotHttp } {
+    match try std.text.from_utf8_slice(bytes) { .Ok(s) => s, .Err(_) => fail invalid() }
+}
+
+/// Where the line at `from` ends, if its CR LF has arrived.
+priv fn line_end(bytes: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at + 1 < bytes.len() {
+        if bytes[at] == '\r' && bytes[at + 1] == '\n' { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn request_line(line: str) -> (Method, str) fails { NotHttp } {
+    let .Ok(first) = try line.split_once(" ") else { fail invalid() }
+    let method: Method = match first.before {
+        "GET" => .Get
+        "PUT" => .Put
+        "PATCH" => .Patch
+        "DELETE" => .Delete
+        _ => fail NotHttp { why: "Invalid HTTP Method: Unsupported HTTP method." }
+    }
+    let .Ok(second) = try first.after.split_once(" ") else { fail invalid() }
+    let uri = second.before
+    let version = second.after
+    if uri.is_empty() { fail NotHttp { why: "Invalid URI: Empty URI not allowed." } }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" { fail NotHttp { why: "Invalid HTTP Version: Unsupported HTTP version." } }
+    (method, absolute_path(uri))
+}
+
+priv fn absolute_path(uri: str) -> str {
+    if uri.starts_with("/") { return uri.clone() }
+    let .Ok(rest) = try uri.strip_prefix("http://") else { return "" }
+    match try rest.find("/") { .Ok(at) => rest[at..rest.len()].clone(), .Err(_) => "" }
+}
+
+priv fn content_length(value: str) -> u64 fails { NotHttp } {
+    let digits = value.trim()
+    let digits = digits.strip_prefix("+") ?? digits
+    try { std.num.parse_u64(digits)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail NotHttp { why: "Invalid header. Reason: Invalid value. Key:Content-Length; Value:$value" }
+    }
+}
+
+/// Refuses a client that rules out the identity encoding, the only one there is.
+priv fn check_encoding(value: str) fails { NotHttp } {
+    for one in value.split(",") {
+        let one = one.trim()
+        if one == "identity;q=0" || one == "*;q=0" {
+            fail NotHttp { why: "Invalid header. Reason: Invalid value. Key:Accept-Encoding; Value:$one" }
+        }
+    }
+}
+
+/// An answer to one request.
+@derive(Eq, Show)
+pub struct Response {
+    pub status: u16
+    /// JSON, or empty.
+    pub body: str = ""
+    /// The request used something Firecracker wants to remove.
+    pub deprecated: bool = false
+}
+
+pub fn Response.done() -> Response { Response { status: 204 } }
+pub fn Response.json(move body: str) -> Response { Response { status: 200, body } }
+
+/// The answer to a request that failed, in Firecracker's shape.
+pub fn Response.fault(status: u16, why: str) -> Response {
+    Response { status, body: std.json.encode(Fault { fault_message: why.clone() }) }
+}
+
+@derive(std.Json)
+priv struct Fault { pub fault_message: str }
+
+/// The answer to bytes that aren't a request. Firecracker doesn't escape the reason.
+pub fn NotHttp.response(e: NotHttp, status: u16) -> Response {
+    Response { status, body: "{ \"error\": \"${e.why}\nAll previous unanswered requests will be dropped.\" }" }
+}
+
+/// Permission to send a body, before the answer itself.
+pub const CONTINUE: str = "HTTP/1.1 100 \r\nServer: Firecracker API\r\nConnection: keep-alive\r\n\r\n"
+
+/// The response as it goes out.
+pub fn Response.text(r: Response) -> str {
+    let out = "HTTP/1.1 ${r.status} \r\nServer: Firecracker API\r\nConnection: keep-alive\r\n"
+    if r.status == 405 { out.push("Allow: PUT, PATCH\r\n") }
+    if r.deprecated { out.push("Deprecation: true\r\n") }
+    if !r.body.is_empty() { out.push("Content-Type: application/json\r\nContent-Length: ${r.body.len()}\r\n") }
+    out.push("\r\n")
+    out.push(r.body)
+    out
+}

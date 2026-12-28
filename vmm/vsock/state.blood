@@ -1,0 +1,26 @@
+/// The socket device in a snapshot. Connections stay behind.
+namespace vmm.vsock
+
+@derive(std.Json)
+pub struct Saved {
+    priv next_port: u32
+    priv resetting: bool
+}
+
+/// Ends every connection and tells a guest that uses the device so.
+pub fn Vsock.save(mut v: Vsock, mut d: vmm.virtio.Device) -> Saved needs { vmm.Ram, vmm.Irq, vmm.Streams } {
+    if d.is_active() && !v.resetting && v.announce_reset(mut d) {
+        for c in v.connections.values_view() { vmm.Streams.close(c.stream) }
+        v.connections.clear()
+        v.owners.clear()
+        v.news.clear()
+        v.resets.clear()
+    }
+    Saved { next_port: v.next_port, resetting: v.resetting }
+}
+
+/// Host ports go on from where they were, so none is soon used twice.
+pub fn Vsock.restore(mut v: Vsock, s: Saved) {
+    v.next_port = std.num.clamp(s.next_port, FIRST_HOST_PORT, LAST_HOST_PORT)
+    v.resetting = s.resetting
+}

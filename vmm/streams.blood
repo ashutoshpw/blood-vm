@@ -1,0 +1,42 @@
+/// Host byte streams, as the vsock device sees them.
+namespace vmm
+
+/// A connected or listening socket, by the backend's own handle.
+@derive(Copy, Eq, Show)
+pub struct StreamId { pub id: u32 }
+
+/// One socket that takes connections, and the queue that watches every stream
+/// opened through it.
+@derive(Copy)
+pub struct StreamHub { pub listener: StreamId, pub queue: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum StreamError {
+    /// Nothing can move until `ready` says so.
+    Blocked
+    /// The peer is gone, or the stream broke.
+    Failed
+    Address { bad: BadAddress }
+}
+
+@derive(Copy, Eq, Show)
+pub struct StreamEvent { pub stream: StreamId, pub readable: bool, pub writable: bool }
+
+/// Every call returns at once. The hub reports changes, not states: after
+/// `Blocked`, one event follows when the stream is ready again, and `ready`
+/// reports it once.
+pub shareable service Streams {
+    /// The next client waiting on the listener.
+    fn accept(hub: StreamHub) -> Option<StreamId>
+    fn connect(hub: StreamHub, path: str) -> Option<StreamId>
+    /// Fills what it can of `into`. Zero means the peer has finished.
+    fn read(stream: StreamId, into: [virtio.Segment]) -> u64 fails { StreamError }
+    fn write(stream: StreamId, from: [virtio.Segment]) -> u64 fails { StreamError }
+    /// Like `read`, into the monitor's own memory.
+    fn receive(stream: StreamId, mut out: [u8]) -> u64 fails { StreamError }
+    fn send(stream: StreamId, data: [u8]) -> u64 fails { StreamError }
+    /// Reading is always watched; writing only while something waits to be written.
+    fn watch_writable(hub: StreamHub, stream: StreamId, on: bool) -> ()
+    fn ready(hub: StreamHub) -> Vec<StreamEvent>
+    fn close(stream: StreamId) -> ()
+}

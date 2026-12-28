@@ -1,0 +1,48 @@
+/// The state every x86-64 vCPU starts with, as the structures KVM takes.
+/// Structures are given as 64-bit words.
+namespace vmm.x86
+
+/// `struct kvm_msrs`: the count, then an index and a value each.
+pub fn boot_msrs() -> Vec<u64> {
+    let entries: [(u64, u64)] = [
+        (0x10, 0) // Time stamp counter
+        (0x174, 0) // SYSENTER code segment, stack and entry
+        (0x175, 0)
+        (0x176, 0)
+        (0x1a0, 1) // IA32_MISC_ENABLE: fast string operations
+        (0x2ff, 1 << 11 | 6) // Memory types on; write-back unless told otherwise
+        (0xc000_0081, 0) // SYSCALL: STAR, LSTAR, CSTAR, flag mask
+        (0xc000_0082, 0)
+        (0xc000_0083, 0)
+        (0xc000_0084, 0)
+        (0xc000_0102, 0) // Kernel GS base
+    ]
+    let out: Vec<u64> = [entries.len()]
+    for (index, value) in entries {
+        out.push(index)
+        out.push(value)
+    }
+    out
+}
+
+/// `struct kvm_fpu` as FNINIT leaves it, with all exceptions masked.
+pub fn boot_fpu() -> [u64; 52] {
+    let f: [u64; 52] = [0; 52]
+    f[16] = 0x37f
+    f[51] = 0x1f80
+    f
+}
+
+// Local vector table entries in `struct kvm_lapic_state`.
+const LVT_LINT0: u64 = 0x350 / 8
+const LVT_LINT1: u64 = 0x360 / 8
+const DELIVERY_MODE: u64 = 0x700
+const MODE_NMI: u64 = 4 << 8
+const MODE_EXTINT: u64 = 7 << 8
+
+/// Wires a local APIC like a PC's: the legacy interrupt controller to input 0,
+/// the NMI to input 1.
+pub fn wire_lapic(mut lapic: [u64]) requires lapic.len == 128 {
+    lapic[LVT_LINT0] = lapic[LVT_LINT0] & ~DELIVERY_MODE | MODE_EXTINT
+    lapic[LVT_LINT1] = lapic[LVT_LINT1] & ~DELIVERY_MODE | MODE_NMI
+}

@@ -1,0 +1,43 @@
+/// Device tree nodes for the devices every arm64 machine has.
+namespace vmm.fdt
+
+const GPIO: u32 = 4
+const KEY_POWER: u32 = 116
+
+priv fn platform(mut w: Writer) {
+    w.node("rtc@${hex(vmm.layout.RTC)}") { mut w =>
+        w.text("compatible", ["arm,pl031", "arm,primecell"])
+        w.words("reg", [vmm.layout.RTC, vmm.layout.MMIO_SLOT])
+        w.cells("clocks", [CLOCK])
+        w.text("clock-names", ["apb_pclk"])
+    }
+    w.node("pl061@${hex(vmm.layout.GPIO)}") { mut w =>
+        w.text("compatible", ["arm,pl061", "arm,primecell"])
+        w.words("reg", [vmm.layout.GPIO, vmm.layout.MMIO_SLOT])
+        w.cells("clocks", [CLOCK])
+        w.text("clock-names", ["apb_pclk"])
+        w.cells("#gpio-cells", [2])
+        w.empty("gpio-controller")
+        w.cells("phandle", [GPIO])
+        w.cells("interrupts", [SPI, vmm.layout.GPIO_IRQ, EDGE])
+    }
+    w.node("gpio-keys") { mut w =>
+        w.text("compatible", ["gpio-keys"])
+        w.node("poweroff") { mut w =>
+            w.text("label", ["GPIO Key Poweroff"])
+            w.cells("linux,code", [KEY_POWER])
+            // The last cell is the polarity: active high.
+            w.cells("gpios", [GPIO, vmm.gpio.POWER_PIN, 0])
+        }
+    }
+    w.node("vmgenid") { mut w =>
+        w.text("compatible", ["microsoft,vmgenid"])
+        w.words("reg", [vmm.generation.ID_AT, vmm.generation.ID_SIZE])
+        w.cells("interrupts", [SPI, vmm.layout.VMGENID_IRQ, EDGE])
+    }
+    w.node("ptp@${vmm.generation.CLOCK_AT}") { mut w =>
+        w.text("compatible", ["amazon,vmclock"])
+        w.words("reg", [vmm.generation.CLOCK_AT, vmm.generation.CLOCK_SIZE])
+        w.cells("interrupts", [SPI, vmm.layout.VMCLOCK_IRQ, EDGE])
+    }
+}

@@ -1,0 +1,52 @@
+/// How the user asks for the metadata service, in Firecracker's vocabulary.
+namespace vmm.mmds
+
+pub const DEFAULT_ADDRESS: u32 = 0xa9fe_a9fe
+
+/// Whether a guest needs a session token to read metadata.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Version { V1, V2 }
+
+/// The body of `PUT /mmds/config` and the `mmds-config` section of a config file.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Config {
+    pub version: Version = .V1
+    /// Interfaces whose guest frames may reach the service.
+    pub network_interfaces: Vec<str>
+    pub ipv4_address: Option<str> = .None
+    /// Always answer in IMDS format, as EC2 does.
+    pub imds_compat: bool = false
+    pub disable_host_get: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfigError { Address, NoInterface, UnknownInterface }
+
+pub fn ConfigError.message(e: ConfigError) -> str {
+    match e {
+        .Address => "The MMDS IPv4 address is not link local."
+        .NoInterface => "The list of network interface IDs that allow forwarding MMDS requests is empty."
+        .UnknownInterface => "The list of network interface IDs provided contains at least one ID that does not correspond to any existing network interface."
+    }
+}
+
+/// Checks `c` against the VM's network interfaces and returns the service's
+/// IPv4 address.
+pub fn Config.address(c: Config, interfaces: [str]) -> u32 fails { ConfigError } {
+    let address = match c.ipv4_address {
+        .Some(text) => {
+            let given = (try std.sys.Ipv4Addr.parse(text)).ok() ?? std.sys.Ipv4Addr.UNSPECIFIED
+            let octets = given.octets()
+            // RFC 3927, 2.1 reserves the first and last 256 addresses.
+            if octets[0] != 169 || octets[1] != 254 || octets[2] == 0 || octets[2] == 255 { fail .Address }
+            std.bytes.load_u32_be(octets, 0)
+        }
+        .None => DEFAULT_ADDRESS
+    }
+    if c.network_interfaces.is_empty() { fail .NoInterface }
+    for wanted in c.network_interfaces {
+        if !interfaces.any({ id => id == wanted }) { fail .UnknownInterface }
+    }
+    address
+}

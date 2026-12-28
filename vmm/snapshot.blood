@@ -1,0 +1,173 @@
+/// The microVM state file.
+///
+/// The file is a header (magic, version, platform, body length), the body and a
+/// CRC-32 of everything before it. All integers are little-endian and every
+/// variable part is preceded by its length. The CRC catches damage, not malice,
+/// so `decode` also checks whatever the monitor will rely on.
+namespace vmm.snapshot
+
+@derive(Copy, Eq, Show)
+pub enum Bad {
+    NotASnapshot
+    Version { found: u32 }
+    /// Taken by another hypervisor or architecture.
+    Platform { found: u32 }
+    Checksum
+    /// A part is missing, too long or contradicts another.
+    Contents
+}
+
+/// One range of guest memory. The memory file holds the ranges back to back.
+@derive(Copy, Eq, Show)
+pub struct Extent { pub guest: u64, pub size: u64 }
+
+/// One vCPU, as the hypervisor backend wrote it.
+pub struct Cpu {
+    /// The guest has not turned this vCPU on, or has turned it off.
+    pub off: bool = false
+    /// Guest time. It is restored apart from the rest, when the guest resumes.
+    pub clock: Vec<u8> = []
+    pub registers: Vec<u8> = []
+}
+
+pub struct State {
+    /// The machine, in the vocabulary it was configured with.
+    pub config: vmm.config.Config
+    pub memory: Vec<Extent>
+    pub cpus: Vec<Cpu>
+    /// The interrupt controllers and, on x86-64, the timer, as the hypervisor
+    /// backend wrote them.
+    pub gic: Vec<u8>
+    /// The host's clock when the vCPUs were saved.
+    pub taken_at: u64
+    pub serial: Vec<u8>
+    /// The other devices every machine has, which depend on the architecture.
+    pub platform: Vec<u8>
+    /// One entry per virtio slot.
+    pub devices: Vec<Vec<u8>>
+}
+
+/// "BLOODVM" and a NUL.
+const MAGIC: u64 = 0x004d_5644_4f4f_4c42
+/// Changes whenever a reader of the old layout would misread the new one.
+pub const VERSION: u32 = 1
+pub const HEADER_SIZE: u64 = 24
+const CRC_SIZE: u64 = 4
+
+// Which hypervisor and processor a state file fits.
+pub const KVM_ARM64: u32 = 1
+pub const HVF_ARM64: u32 = 2
+pub const KVM_X86_64: u32 = 3
+
+const MAX_CPUS: u64 = 32
+const MAX_EXTENTS: u64 = 4
+const MAX_DEVICES: u64 = 256
+/// Every host page size divides this many bytes.
+const PAGE_MASK: u64 = 0xffff
+/// No arm64 or x86-64 guest physical address is wider.
+const MAX_ADDRESS: u64 = (1 << 52) - 1
+
+/// Writes `s` for hosts of kind `platform`.
+pub fn State.encode(s: State, platform: u32) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u64_le(MAGIC)
+    w.push_u32_le(VERSION)
+    w.push_u32_le(platform)
+    w.push_u64_le(0)
+    push_part(mut w, std.json.encode(s.config))
+    w.push_u32_le(s.memory.len().to_u32())
+    for m in s.memory { w.push_u64_le(m.guest); w.push_u64_le(m.size) }
+    w.push_u32_le(s.cpus.len().to_u32())
+    for c in s.cpus {
+        w.push_u8(if c.off { 1 } else { 0 })
+        push_part(mut w, c.clock)
+        push_part(mut w, c.registers)
+    }
+    push_part(mut w, s.gic)
+    w.push_u64_le(s.taken_at)
+    push_part(mut w, s.serial)
+    push_part(mut w, s.platform)
+    w.push_u32_le(s.devices.len().to_u32())
+    for d in s.devices { push_part(mut w, d) }
+    w.put_u64_le(16, w.len() - HEADER_SIZE)
+    w.push_u32_le(std.hash.crc32(w.view_of()))
+    w.into_vec()
+}
+
+/// The version of the state file that starts with `header`.
+pub fn version_of(header: [u8]) -> u32 fails { Bad } {
+    if header.len() < HEADER_SIZE || std.bytes.load_u64_le(header, 0) != MAGIC { fail .NotASnapshot }
+    std.bytes.load_u32_le(header, 8)
+}
+
+/// Reads a state file written on a host of kind `platform`.
+pub fn decode(file: [u8], platform: u32) -> State fails { Bad } {
+    let version = version_of(file)?
+    if version != VERSION { fail Bad.Version { found: version } }
+    if file.len() < HEADER_SIZE + CRC_SIZE { fail .Contents }
+    let end = file.len() - CRC_SIZE
+    if std.bytes.load_u64_le(file, 16) != end - HEADER_SIZE { fail .Contents }
+    if std.hash.crc32(file[..end]) != std.bytes.load_u32_le(file, end) { fail .Checksum }
+    let made_for = std.bytes.load_u32_le(file, 12)
+    if made_for != platform { fail Bad.Platform { found: made_for } }
+    let r = std.bytes.Reader.new(file[HEADER_SIZE..end])
+    let .Some(state) = read_state(mut r) else { fail .Contents }
+    if !r.is_empty() || !state.is_consistent(if platform == KVM_X86_64 { vmm.Places.x86() } else { vmm.Places.arm64() }) { fail .Contents }
+    state
+}
+
+priv fn read_state(mut r: std.bytes.Reader) -> Option<State> {
+    let .Ok(config) = try std.json.decode_bytes<vmm.config.Config>(read_part(mut r)?) else { return .None }
+    let memory: Vec<Extent> = []
+    for _ in 0..read_count(mut r, MAX_EXTENTS)? { memory.push(Extent { guest: r.u64_le()?, size: r.u64_le()? }) }
+    let cpus: Vec<Cpu> = []
+    for _ in 0..read_count(mut r, MAX_CPUS)? {
+        cpus.push(Cpu { off: r.bool()?, clock: read_part(mut r)?.to_vec(), registers: read_part(mut r)?.to_vec() })
+    }
+    let gic = read_part(mut r)?.to_vec()
+    let taken_at = r.u64_le()?
+    let serial = read_part(mut r)?.to_vec()
+    let platform = read_part(mut r)?.to_vec()
+    let devices: Vec<Vec<u8>> = []
+    for _ in 0..read_count(mut r, MAX_DEVICES)? { devices.push(read_part(mut r)?.to_vec()) }
+    .Some(State { config, memory, cpus, gic, taken_at, serial, platform, devices })
+}
+
+/// Whether the parts agree on a machine that can exist.
+priv fn State.is_consistent(s: State, places: vmm.Places) -> bool {
+    if s.cpus.is_empty() || s.cpus.len() != s.config.machine.vcpu_count.to_u64() { return false }
+    let mib = s.config.machine.mem_size_mib
+    if mib == 0 || mib > MAX_ADDRESS >> 20 { return false }
+    // RAM comes first, then what else there is.
+    let ram = places.ram(mib << 20)
+    if s.memory.len() < ram.len() { return false }
+    for i in 0..ram.len() { if s.memory[i].guest != ram[i].at || s.memory[i].size != ram[i].len { return false } }
+    for i in 0..s.memory.len() {
+        let m = s.memory[i]
+        if m.size == 0 || (m.guest | m.size) & PAGE_MASK != 0 || (m.guest | m.size) > MAX_ADDRESS { return false }
+        for other in s.memory[..i] { if m.guest < other.guest + other.size && other.guest < m.guest + m.size { return false } }
+    }
+    true
+}
+
+/// The size of the memory file.
+pub fn State.memory_size(s: State) -> u64 {
+    let sum: u64 = 0
+    for m in s.memory { sum += m.size }
+    sum
+}
+
+pub fn push_part(mut w: std.bytes.Writer, part: [u8]) {
+    w.push_u32_le(part.len().to_u32())
+    w.push_bytes(part)
+}
+
+pub fn read_part(mut r: std.bytes.Reader) -> Option<[u8]> {
+    let len = r.u32_le()?
+    r.take(len.to_u64())
+}
+
+priv fn read_count(mut r: std.bytes.Reader, most: u64) -> Option<u64> {
+    let n = r.u32_le()?.to_u64()
+    if n <= most { .Some(n) } else { .None }
+}

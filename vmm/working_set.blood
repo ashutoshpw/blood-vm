@@ -1,0 +1,63 @@
+/// The file that lists which pages a restored guest used, so that later restores
+/// can prepare them.
+///
+/// It is a header (magic, version, number of pages in the guest's memory, number
+/// of written and of read runs) and the runs, each a first page and a length of
+/// 32 bits. Pages are 4 KiB and count through the memory file. All integers are
+/// little-endian. The file is only advice: a wrong one costs time and memory, so
+/// it has no checksum, but nothing in it may lead outside the guest's memory.
+namespace vmm.working_set
+
+pub const PAGE: u64 = 4096
+
+/// "BLOODWS" and a NUL.
+const MAGIC: u64 = 0x0053_5744_4f4f_4c42
+const VERSION: u32 = 1
+const HEADER_SIZE: u64 = 28
+/// No file is larger.
+pub const FILE_MAX: u64 = 1 << 20
+const RUNS_MAX: u64 = (FILE_MAX - HEADER_SIZE) / 8
+
+pub struct WorkingSet {
+    /// These have a private copy.
+    pub written: Vec<(u64, u64)>
+    /// These the guest, or something near it, only read.
+    pub read: Vec<(u64, u64)>
+}
+
+/// Describes pages of a memory of `pages` pages. What doesn't fit is left out.
+pub fn WorkingSet.encode(s: WorkingSet, pages: u64) -> Vec<u8> {
+    let written = std.num.min(s.written.len(), RUNS_MAX)
+    let read = std.num.min(s.read.len(), RUNS_MAX - written)
+    let w = std.bytes.Writer.new()
+    w.push_u64_le(MAGIC)
+    w.push_u32_le(VERSION)
+    w.push_u64_le(pages)
+    w.push_u32_le(written.to_u32())
+    w.push_u32_le(read.to_u32())
+    for (first, count) in s.written[..written] { w.push_u32_le(first.to_u32()); w.push_u32_le(count.to_u32()) }
+    for (first, count) in s.read[..read] { w.push_u32_le(first.to_u32()); w.push_u32_le(count.to_u32()) }
+    w.into_vec()
+}
+
+/// Reads a list for a memory of `pages` pages, or `.None` if it isn't one.
+pub fn decode(file: [u8], pages: u64) -> Option<WorkingSet> {
+    let r = std.bytes.Reader.new(file)
+    if r.u64_le()? != MAGIC || r.u32_le()? != VERSION || r.u64_le()? != pages { return .None }
+    let (written, read) = (r.u32_le()?.to_u64(), r.u32_le()?.to_u64())
+    if file.len() != HEADER_SIZE + (written + read) * 8 { return .None }
+    .Some(WorkingSet { written: read_runs(mut r, written, pages)?, read: read_runs(mut r, read, pages)? })
+}
+
+/// Reads `count` runs, which must be in order and among the first `pages` pages.
+priv fn read_runs(mut r: std.bytes.Reader, count: u64, pages: u64) -> Option<Vec<(u64, u64)>> {
+    let out: Vec<(u64, u64)> = []
+    let free: u64 = 0
+    for _ in 0..count {
+        let (first, len) = (r.u32_le()?.to_u64(), r.u32_le()?.to_u64())
+        if len == 0 || first < free || first + len > pages { return .None }
+        free = first + len
+        out.push((first, len))
+    }
+    .Some(out)
+}

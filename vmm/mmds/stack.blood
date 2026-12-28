@@ -1,0 +1,267 @@
+/// The service's end of the wire: just enough ARP, IPv4 and TCP to answer one
+/// guest interface over raw Ethernet frames, with no socket on the host.
+namespace vmm.mmds
+
+const ETHERNET_HEADER: u64 = 14
+const ETHERTYPE_IPV4: u16 = 0x0800
+const ETHERTYPE_ARP: u16 = 0x0806
+const ARP_SIZE: u64 = 28
+/// Ethernet hardware, IPv4 protocol, their address sizes, and the operation.
+const ARP_REQUEST: [u8; 8] = [0, 1, 8, 0, 6, 4, 0, 1]
+const ARP_REPLY: [u8; 8] = [0, 1, 8, 0, 6, 4, 0, 2]
+const IP_HEADER: u64 = 20
+const IP_TCP: u8 = 6
+
+/// Firecracker's address for the service.
+const MAC: [u8; 6] = [0x06, 0x01, 0x23, 0x45, 0x67, 0x01]
+const PORT: u16 = 80
+const MAX_CONNECTIONS: u64 = 30
+const MAX_RESETS: u64 = 100
+
+/// How many leading bytes of a frame `Stack.wants` looks at.
+pub const PEEK_SIZE: u64 = ETHERNET_HEADER + ARP_SIZE
+
+/// What happened on one interface, by the names of Firecracker's `mmds` metrics.
+@derive(Default, Eq, Show)
+pub struct Counts {
+    pub rx_accepted: u64 = 0
+    pub rx_accepted_err: u64 = 0
+    pub rx_accepted_unusual: u64 = 0
+    pub rx_count: u64 = 0
+    pub tx_bytes: u64 = 0
+    pub tx_count: u64 = 0
+    pub tx_frames: u64 = 0
+    pub connections_created: u64 = 0
+    pub connections_destroyed: u64 = 0
+}
+
+/// A reset for a client we keep no other state for.
+@derive(Copy)
+pub struct Reset { pub address: u32, pub port: u16, pub segment: Outgoing }
+
+pub struct Stack {
+    priv address: u32
+    /// Where our frames go: the last sender's address.
+    priv guest_mac: [u8; 6] = MAC
+    /// The IPv4 address that asked who we are.
+    priv asked_by: Option<u32> = .None
+    priv resets: Vec<Reset> = []
+    priv connections: Vec<Connection> = []
+    /// The connection to try first, so that a busy one can't starve the rest.
+    priv turn: u64 = 0
+    pub counts: Counts = Counts {}
+}
+
+/// The service at IPv4 `address`, as `Config.address` returns it.
+pub fn Stack.new(address: u32) -> Stack { Stack { address } }
+
+/// Whether a frame from the guest is for the service and not for the network.
+/// Its first `PEEK_SIZE` bytes, or all if it has fewer, are enough to tell.
+pub fn Stack.wants(s: Stack, frame: [u8]) -> bool {
+    if frame.len() < ETHERNET_HEADER + IP_HEADER { return false }
+    let kind = std.bytes.load_u16_be(frame, 12)
+    if kind == ETHERTYPE_IPV4 { return std.bytes.load_u32_be(frame, 30) == s.address }
+    kind == ETHERTYPE_ARP && frame.len() >= PEEK_SIZE && std.bytes.load_u32_be(frame, 38) == s.address
+}
+
+/// Consumes a frame the guest sent, without its virtio header. Returns false if
+/// it isn't for the service. Checksums aren't verified, since the guest may
+/// have left them to the device.
+pub fn Stack.receive(mut s: Stack, frame: [u8], now: u64, mut mmds: Mmds) -> bool {
+    if !s.wants(frame) { return false }
+    s.counts.rx_accepted += 1
+    let body = frame[ETHERNET_HEADER..]
+    if std.bytes.load_u16_be(frame, 12) == ETHERTYPE_ARP {
+        s.receive_arp(body)
+        return true
+    }
+    let .Some(payload) = ip_payload(body) else {
+        s.counts.rx_accepted_err += 1
+        return true
+    }
+    if body[9] != IP_TCP {
+        s.counts.rx_accepted_unusual += 1
+        return true
+    }
+    let segment = Segment.parse(payload)
+    if segment is .Some(tcp) && tcp.target == PORT {
+        s.counts.rx_count += 1
+        s.guest_mac = mac_at(frame, 6)
+        s.receive_tcp(std.bytes.load_u32_be(body, 12), tcp, now, mut mmds)
+    } else {
+        s.counts.rx_accepted_err += 1
+    }
+    true
+}
+
+priv fn Stack.receive_arp(mut s: Stack, arp: [u8]) {
+    if !std.bytes.starts_with(arp, ARP_REQUEST) {
+        s.counts.rx_accepted_err += 1
+        return
+    }
+    s.guest_mac = mac_at(arp, 8)
+    s.asked_by = .Some(std.bytes.load_u32_be(arp, 14))
+}
+
+/// The payload of an IPv4 packet, or `.None` if the header is wrong or the
+/// packet is only a fragment.
+priv fn ip_payload(packet: [u8]) -> Option<[u8]> from { packet } {
+    let header = (packet[0] & 0x0f).to_u64() * 4
+    let total = std.bytes.load_u16_be(packet, 2).to_u64()
+    let fragment = std.bytes.load_u16_be(packet, 6) & 0x3fff
+    if packet[0] >> 4 != 4 || header < IP_HEADER || total < header || total > packet.len() || fragment != 0 { return .None }
+    .Some(packet[header..total])
+}
+
+priv fn mac_at(bytes: [u8], at: u64) -> [u8; 6] {
+    let mac: [u8; 6] = [0; 6]
+    let _ = std.slice.copy_from(mut mac, bytes[at..at + 6])
+    mac
+}
+
+priv fn Stack.receive_tcp(mut s: Stack, address: u32, segment: Segment, now: u64, mut mmds: Mmds) {
+    if s.connections.find_index({ c => c.port == segment.source && c.address == address }) is .Some(i) {
+        if s.connections[i].receive(segment, now, mut mmds) is .Some(reset) { s.queue_reset(address, segment.source, reset) }
+        s.drop_if_done(i)
+        return
+    }
+    if segment.flags != SYN {
+        if !segment.has(RST) { s.queue_reset(address, segment.source, refusal(segment)) }
+        return
+    }
+    // A client whose SYN goes unanswered tries again, by when there may be room.
+    if !segment.opens() || !s.make_room(now) { return }
+    s.connections.push(Connection.new(address, segment, now))
+    s.counts.connections_created += 1
+}
+
+/// Makes room for one more connection, at the cost of an idle one if need be.
+priv fn Stack.make_room(mut s: Stack, now: u64) -> bool {
+    if s.connections.len() < MAX_CONNECTIONS { return true }
+    let .Some(i) = s.connections.find_index({ c => c.is_idle(now) }) else { return false }
+    let reset = s.connections[i].reset()
+    s.queue_reset(s.connections[i].address, s.connections[i].port, reset)
+    s.drop_if_done(i)
+    true
+}
+
+/// Resets are a courtesy. Past the limit the client has to time out.
+priv fn Stack.queue_reset(mut s: Stack, address: u32, port: u16, segment: Outgoing) {
+    if s.resets.len() < MAX_RESETS { s.resets.push(Reset { address, port, segment }) }
+}
+
+priv fn Stack.drop_if_done(mut s: Stack, i: u64) {
+    if !s.connections[i].is_done() { return }
+    let _ = s.connections.swap_remove(i) ?? { return }
+    s.counts.connections_destroyed += 1
+}
+
+/// When `next_frame` will have a frame: 0 for now, `.None` for not before the
+/// guest sends one.
+pub fn Stack.due(s: Stack) -> Option<u64> {
+    if s.asked_by.is_some() || !s.resets.is_empty() { return .Some(0) }
+    let soonest: Option<u64> = .None
+    for c in s.connections {
+        if c.due() is .Some(at) { soonest = .Some(std.num.min(at, soonest ?? at)) }
+    }
+    soonest
+}
+
+/// The next frame for the guest at `now`, without a virtio header. It carries
+/// no more payload than the guest's MSS allows, and all checksums are filled in.
+pub fn Stack.next_frame(mut s: Stack, now: u64) -> Option<Vec<u8>> {
+    let frame = s.make_frame(now)?
+    s.counts.tx_count += 1
+    s.counts.tx_frames += 1
+    s.counts.tx_bytes += frame.len()
+    .Some(frame)
+}
+
+priv fn Stack.make_frame(mut s: Stack, now: u64) -> Option<Vec<u8>> {
+    if s.asked_by is .Some(asker) {
+        s.asked_by = .None
+        return .Some(s.arp_reply(asker))
+    }
+    if s.resets.try_pop() is .Some(reset) {
+        return .Some(s.tcp_frame(reset.address, reset.port, reset.segment, []))
+    }
+    let count = s.connections.len()
+    for n in 0..count {
+        let i = (s.turn + n) % count
+        if (s.connections[i].due() ?? u64.MAX) > now { continue }
+        s.turn = i + 1
+        let out = s.connections[i].send(now)
+        let c: view Connection = s.connections[i]
+        let frame = s.tcp_frame(c.address, c.port, out, c.outbox[out.from..out.to])
+        s.drop_if_done(i)
+        return .Some(frame)
+    }
+    .None
+}
+
+/// An empty frame for the guest.
+priv fn Stack.frame(s: Stack, kind: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(s.guest_mac)
+    out.push_bytes(MAC)
+    out.push_u16_be(kind)
+    out
+}
+
+priv fn Stack.arp_reply(s: Stack, asker: u32) -> Vec<u8> {
+    let out = s.frame(ETHERTYPE_ARP)
+    out.push_bytes(ARP_REPLY)
+    out.push_bytes(MAC)
+    out.push_u32_be(s.address)
+    out.push_bytes(s.guest_mac)
+    out.push_u32_be(asker)
+    out.into_vec()
+}
+
+priv fn Stack.tcp_frame(s: Stack, address: u32, port: u16, segment: Outgoing, payload: [u8]) -> Vec<u8> {
+    let options: u64 = if segment.mss == 0 { 0 } else { 4 }
+    let length = TCP_HEADER + options + payload.len()
+    let out = s.frame(ETHERTYPE_IPV4)
+
+    let ip = out.len()
+    // Version 4, a header of five words, no special service.
+    out.push_u16_be(0x4500)
+    out.push_u16_be((IP_HEADER + length).to_u16())
+    out.push_u32_be(0)
+    // The frame crosses no router, so a time to live of 1 will do.
+    out.push_byte(1)
+    out.push_byte(IP_TCP)
+    out.push_u16_be(0)
+    out.push_u32_be(s.address)
+    out.push_u32_be(address)
+    out.put_u16_be(ip + 10, checksum(out.view_of()[ip..], 0))
+
+    let tcp = out.len()
+    out.push_u16_be(PORT)
+    out.push_u16_be(port)
+    out.push_u32_be(segment.seq)
+    out.push_u32_be(segment.ack)
+    out.push_byte(((TCP_HEADER + options) / 4 << 4).to_u8())
+    out.push_byte(segment.flags)
+    out.push_u16_be(segment.window)
+    out.push_u32_be(0)
+    if segment.mss != 0 {
+        out.push_u16_be(0x0204)
+        out.push_u16_be(segment.mss)
+    }
+    out.push_bytes(payload)
+    // The sum also covers a pseudo-header: both addresses, protocol and length.
+    let pseudo = IP_TCP.to_u64() + length
+    out.put_u16_be(tcp + 16, checksum(out.view_of()[ip + 12..], pseudo))
+    out.into_vec()
+}
+
+/// The Internet checksum (RFC 1071) of `bytes` and the 16-bit words in `sum`.
+priv fn checksum(bytes: [u8], sum: u64) -> u16 {
+    let total = sum
+    let words = bytes.len() / 2
+    for i in 0..words { total += std.bytes.load_u16_be(bytes, i * 2).to_u64() }
+    if bytes.len() % 2 == 1 { total += bytes[bytes.len() - 1].to_u64() << 8 }
+    while total > 0xffff { total = (total & 0xffff) + (total >> 16) }
+    ~total.to_u16()
+}

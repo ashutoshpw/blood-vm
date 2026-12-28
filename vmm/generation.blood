@@ -1,0 +1,55 @@
+/// How a guest learns that it was copied or restored: VMGenID, a random number
+/// that is new for every VM, and VMClock, a page that counts disruptions. Both
+/// live in the part of memory the guest's own allocator never sees.
+namespace vmm.generation
+
+pub const SYSTEM_END: u64 = vmm.layout.DRAM_START + vmm.layout.SYSTEM_SIZE
+pub const ID_SIZE: u64 = 16
+pub const ID_AT: u64 = SYSTEM_END - ID_SIZE
+pub const CLOCK_SIZE: u64 = 0x1000
+pub const CLOCK_AT: u64 = SYSTEM_END - 2 * CLOCK_SIZE
+
+// Fields of `struct vmclock_abi`.
+const MAGIC: u32 = 0x4b4c_4356
+const SEQUENCE: u64 = 12
+const DISRUPTIONS: u64 = 16
+const GENERATION: u64 = 104
+const ABI_SIZE: u64 = 112
+
+const COUNTER_INVALID: u8 = 0xff
+const HAS_GENERATION: u64 = 1 << 8
+const NOTIFIES: u64 = 1 << 9
+
+/// Fills in both areas for a new VM, below `end` as `ID_AT` and `CLOCK_AT` are
+/// below arm64's. `id` is 16 random bytes.
+pub fn publish(id: [u8], end: u64) needs { vmm.Ram } fails { vmm.BadAddress } {
+    vmm.Ram.write(end - ID_SIZE, id)?
+    let page = std.bytes.Bytes.zeroed(ABI_SIZE)
+    page.put_u32_le(0, MAGIC)
+    page.put_u32_le(4, CLOCK_SIZE.to_u32())
+    page.put_u16_le(8, 1)
+    // The page tells no time: only its counts mean something.
+    page.set(10, COUNTER_INVALID)
+    page.put_u64_le(24, HAS_GENERATION | NOTIFIES)
+    vmm.Ram.write(end - 2 * CLOCK_SIZE, page.view_of())?
+}
+
+/// Tells a restored guest that it is a new generation. `id` is 16 fresh bytes,
+/// `end` as for `publish`, and `line` the ID's interrupt. The clock's is the next.
+pub fn renew(id: [u8], end: u64, line: u32) needs { vmm.Ram, vmm.Irq } fails { vmm.BadAddress } {
+    let clock = end - 2 * CLOCK_SIZE
+    vmm.Ram.write(end - ID_SIZE, id)?
+    vmm.Irq.raise(line)
+    // An odd sequence number marks the page as being changed, so it must be
+    // visible before the changes are. The last store has release order.
+    let sequence = vmm.Ram.load32(clock + SEQUENCE)? | 1
+    vmm.Ram.store32(clock + SEQUENCE, sequence)?
+    std.sync.fence(.SeqCst)
+    for field in [DISRUPTIONS, GENERATION] {
+        let next = std.bytes.Bytes.zeroed(8)
+        next.put_u64_le(0, vmm.Ram.load64(clock + field)?.wrapping_add(1))
+        vmm.Ram.write(clock + field, next.view_of())?
+    }
+    vmm.Ram.store32(clock + SEQUENCE, sequence.wrapping_add(1))?
+    vmm.Irq.raise(line + 1)
+}

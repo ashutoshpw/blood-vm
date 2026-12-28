@@ -1,0 +1,252 @@
+/// Memory hotplug: the virtio memory device (virtio 1.2, section 5.15).
+///
+/// One guest physical range is set aside. The host sets how much of it the
+/// guest should have, and the guest plugs or unplugs blocks to get there. Blocks
+/// are grouped into slots; a slot without plugged blocks is out of the guest's
+/// reach altogether.
+namespace vmm.hotplug
+
+/// Unplugged memory must not even be read. Without this the guest might.
+const F_UNPLUGGED_INACCESSIBLE: u64 = 1 << 1
+
+const MIN_BLOCK_MIB: u32 = 2
+const MIN_SLOT_MIB: u32 = 128
+
+const REQUEST_SIZE: u64 = 24
+const RESPONSE_SIZE: u64 = 10
+
+const PLUG: u16 = 0
+const UNPLUG: u16 = 1
+const UNPLUG_ALL: u16 = 2
+const STATE: u16 = 3
+
+const ACK: u16 = 0
+const ERROR: u16 = 3
+
+const ALL_PLUGGED: u16 = 0
+const ALL_UNPLUGGED: u16 = 1
+const MIXED: u16 = 2
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Config {
+    pub total_size_mib: u32
+    /// The least the guest can plug or unplug.
+    pub block_size_mib: u32 = 2
+    /// The least the host can put out of the guest's reach.
+    pub slot_size_mib: u32 = 128
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Status {
+    pub block_size_mib: u32
+    pub total_size_mib: u32
+    pub slot_size_mib: u32
+    pub plugged_size_mib: u32
+    pub requested_size_mib: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    BlockTooSmall
+    BlockNotPowerOfTwo
+    SlotTooSmall
+    SlotNotBlocks { block_mib: u32 }
+    TotalTooSmall { slot_mib: u32 }
+    TotalNotSlots { slot_mib: u32 }
+    NotFound
+    NotActive
+    InvalidSize { bytes: u64 }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .BlockTooSmall => "Block size must not be lower than $MIN_BLOCK_MIB MiB"
+        .BlockNotPowerOfTwo => "Block size must be a power of 2"
+        .SlotTooSmall => "Slot size must not be lower than $MIN_SLOT_MIB MiB"
+        .SlotNotBlocks { block_mib } => "Slot size must be a multiple of block size ($block_mib MiB)"
+        .TotalTooSmall { slot_mib } => "Total size must not be lower than slot size ($slot_mib MiB)"
+        .TotalNotSlots { slot_mib } => "Total size must be a multiple of slot size ($slot_mib MiB)"
+        .NotFound => "Device not found"
+        .NotActive => "Device is not active"
+        .InvalidSize { bytes } => "Size $bytes is invalid: it must be a multiple of block size and less than the total size"
+    }
+}
+
+pub fn Config.validate(c: Config) fails { Error } {
+    let block = c.block_size_mib
+    let slot = c.slot_size_mib
+    if block < MIN_BLOCK_MIB { fail Error.BlockTooSmall }
+    if block & (block - 1) != 0 { fail Error.BlockNotPowerOfTwo }
+    if slot < MIN_SLOT_MIB { fail Error.SlotTooSmall }
+    if slot % block != 0 { fail Error.SlotNotBlocks { block_mib: block } }
+    if c.total_size_mib < slot { fail Error.TotalTooSmall { slot_mib: slot } }
+    if c.total_size_mib % slot != 0 { fail Error.TotalNotSlots { slot_mib: slot } }
+}
+
+pub struct Hotplug {
+    /// Where the hotpluggable range starts.
+    pub at: u64
+    pub size: u64
+    pub block: u64
+    pub slot: u64
+    /// How much of the range the guest may touch at present.
+    priv usable: u64 = 0
+    priv requested: u64 = 0
+    /// Which blocks are plugged.
+    priv blocks: Vec<bool>
+    priv plugged: u64 = 0
+}
+
+/// Blocks `first` up to but not including `end`.
+@derive(std.Json, Copy)
+priv struct Range { first: u64, end: u64 }
+
+/// Builds the device for a valid configuration, with nothing plugged.
+pub fn Hotplug.new(c: Config, at: u64, line: u32) -> (vmm.virtio.Device, Hotplug) {
+    let blocks = [false for _ in 0..(c.total_size_mib / c.block_size_mib).to_u64()]
+    let h = Hotplug { at, size: mib(c.total_size_mib), block: mib(c.block_size_mib), slot: mib(c.slot_size_mib), blocks }
+    (vmm.virtio.Device.new(vmm.virtio.ID_MEM, line, F_UNPLUGGED_INACCESSIBLE, h.space(), [256]).without_event_index(), h)
+}
+
+/// Configuration space, `struct virtio_mem_config`.
+priv fn Hotplug.space(h: Hotplug) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(56)
+    out.put_u64_le(0, h.block)
+    out.put_u64_le(16, h.at)
+    out.put_u64_le(24, h.size)
+    out.put_u64_le(32, h.usable)
+    out.put_u64_le(40, h.plugged)
+    out.put_u64_le(48, h.requested)
+    out.into_vec()
+}
+
+pub fn Hotplug.status(h: Hotplug) -> Status {
+    Status {
+        block_size_mib: to_mib(h.block)
+        total_size_mib: to_mib(h.size)
+        slot_size_mib: to_mib(h.slot)
+        plugged_size_mib: to_mib(h.plugged)
+        requested_size_mib: to_mib(h.requested)
+    }
+}
+
+/// Asks the guest to grow or shrink its hotplugged memory to `target_mib`.
+pub fn Hotplug.resize(mut h: Hotplug, mut d: vmm.virtio.Device, target_mib: u32) needs { vmm.Irq } fails { Error } {
+    if !d.is_active() { fail Error.NotActive }
+    let target = mib(target_mib)
+    if target % h.block != 0 || target > h.size { fail Error.InvalidSize { bytes: target } }
+    // The usable part shrinks only when the guest unplugs everything.
+    if h.usable < target { h.usable = (target + h.slot - 1) / h.slot * h.slot }
+    h.requested = target
+    d.set_config(h.space())
+}
+
+/// Does what a register store asked for. A reset changes nothing here: plugged
+/// memory outlives the driver.
+pub fn Hotplug.handle(mut h: Hotplug, mut d: vmm.virtio.Device, event: vmm.virtio.Event) needs { vmm.Ram, vmm.Irq, vmm.Reclaim, vmm.Slots } {
+    match event {
+        .Activate => if !d.accepted(F_UNPLUGGED_INACCESSIBLE) { d.stop() }
+        .Notify { queue } => {
+            d.serve(queue) { mut q => try h.serve(mut q) }
+            d.config = h.space()
+        }
+        _ => {}
+    }
+}
+
+priv fn Hotplug.serve(mut h: Hotplug, mut q: vmm.virtio.Queue) -> bool needs { vmm.Ram, vmm.Reclaim, vmm.Slots } fails { vmm.virtio.Broken } {
+    for _ in 0..q.size {
+        let .Some(chain) = q.pop()? else { return true }
+        let written = h.request(chain) ?? 0
+        q.push(chain.head, written.to_u32())?
+    }
+    true
+}
+
+/// Answers one request. Returns how many bytes it wrote.
+priv fn Hotplug.request(mut h: Hotplug, chain: vmm.virtio.Chain) -> u64 needs { vmm.Ram, vmm.Reclaim, vmm.Slots } fails { vmm.BadAddress } {
+    let request = vmm.virtio.gather(chain.readable, REQUEST_SIZE)?
+    if request.len() < REQUEST_SIZE || chain.writable_len() < RESPONSE_SIZE { return 0 }
+    let kind = std.bytes.load_u16_le(request, 0)
+    let range = h.range(std.bytes.load_u64_le(request, 8), std.bytes.load_u16_le(request, 16).to_u64())
+    let result = ERROR
+    let state = 0u16
+    match (kind, range) {
+        (PLUG, .Some(r)) => {
+            let fits = h.plugged + (r.end - r.first) * h.block <= h.requested
+            if fits && h.state(r) == ALL_UNPLUGGED && h.change(r, true) { result = ACK }
+        }
+        (UNPLUG, .Some(r)) => if h.state(r) == ALL_PLUGGED && h.change(r, false) { result = ACK }
+        (UNPLUG_ALL, _) => if h.change(Range { first: 0, end: h.blocks.len() }, false) {
+            h.usable = 0
+            result = ACK
+        }
+        (STATE, .Some(r)) => {
+            result = ACK
+            state = h.state(r)
+        }
+        _ => {}
+    }
+    let response = std.bytes.Bytes.zeroed(RESPONSE_SIZE)
+    response.put_u16_le(0, result)
+    response.put_u16_le(8, state)
+    vmm.virtio.scatter(chain.writable, 0, response.view_of())?
+}
+
+/// The blocks a request names, if they lie in the usable part of the range.
+priv fn Hotplug.range(h: Hotplug, at: u64, count: u64) -> Option<Range> {
+    if at < h.at || (at - h.at) % h.block != 0 || count == 0 { return .None }
+    let first = (at - h.at) / h.block
+    let usable = h.usable / h.block
+    if first >= usable || count > usable - first { return .None }
+    .Some(Range { first, end: first + count })
+}
+
+priv fn Hotplug.state(h: Hotplug, r: Range) -> u16 {
+    let plugged = h.count(r)
+    if plugged == 0 { ALL_UNPLUGGED } else if plugged == r.end - r.first { ALL_PLUGGED } else { MIXED }
+}
+
+priv fn Hotplug.count(h: Hotplug, r: Range) -> u64 {
+    let n: u64 = 0
+    for i in r.first..r.end { if h.blocks[i] { n += 1 } }
+    n
+}
+
+/// Plugs or unplugs `r`, one slot at a time. Returns whether the host agreed.
+/// The model never records a block the host refused.
+fn Hotplug.change(mut h: Hotplug, r: Range, plug: bool) -> bool needs { vmm.Reclaim, vmm.Slots } {
+    let per_slot = h.slot / h.block
+    let first = r.first
+    while first < r.end {
+        let slot = first / per_slot
+        let end = std.num.min(r.end, (slot + 1) * per_slot)
+        if !h.change_in_slot(slot, Range { first, end }, plug) { return false }
+        first = end
+    }
+    true
+}
+
+priv fn Hotplug.change_in_slot(mut h: Hotplug, slot: u64, r: Range, plug: bool) -> bool needs { vmm.Reclaim, vmm.Slots } {
+    let per_slot = h.slot / h.block
+    let whole = h.count(Range { first: slot * per_slot, end: (slot + 1) * per_slot })
+    let touched = h.count(r)
+    if !plug && touched == 0 { return true }
+    let slot_at = h.at + slot * h.slot
+    if plug {
+        if whole == 0 && (try vmm.Slots.attach(slot_at)) is .Err(_) { return false }
+    } else if whole == touched {
+        if (try vmm.Slots.detach(slot_at)) is .Err(_) { return false }
+    } else {
+        // Even if the host can't free the blocks, the guest has given them up.
+        let _ = try vmm.Reclaim.discard(h.at + r.first * h.block, (r.end - r.first) * h.block)
+    }
+    for i in r.first..r.end { h.blocks[i] = plug }
+    h.plugged -= touched * h.block
+    if plug { h.plugged += (r.end - r.first) * h.block }
+    true
+}
+
+priv fn mib(n: u32) -> u64 { n.to_u64() << 20 }
+priv fn to_mib(bytes: u64) -> u32 { (bytes >> 20).to_u32() }

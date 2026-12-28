@@ -1,0 +1,158 @@
+/// The little of HTTP/1 that metadata requests need: no bodies, no chunking.
+namespace vmm.mmds
+
+/// The shortest request line there is: `GET / HTTP/1.1`.
+const REQUEST_LINE_MIN: u64 = 14
+
+@derive(Copy, Eq, Show)
+pub enum Method { Get, Put, Unsupported }
+
+/// A request reduced to what the service looks at.
+pub struct Request {
+    priv method: Method = .Get
+    /// The path as sent, or empty if the target has none.
+    priv path: str = ""
+    priv version: str = "HTTP/1.1"
+    /// The client asked for JSON.
+    priv json: bool = false
+    priv token: Option<str> = .None
+    /// The lifetime header, by the name the client used, and its value.
+    priv ttl: Option<(str, str)> = .None
+    /// The name of an `X-Forwarded-For` header, which betrays a proxy.
+    priv forwarded: Option<str> = .None
+}
+
+/// The connection's bytes aren't a request, so nothing after them can be
+/// trusted to be one either.
+@derive(Eq, Show)
+pub struct BadRequest { priv status: u16 = 400, priv why: str = "Invalid request." }
+
+/// Reads the request at the start of `input` and its length, or `.None` if it
+/// hasn't arrived whole.
+pub fn Request.parse(input: [u8]) -> Option<(Request, u64)> fails { BadRequest } {
+    let at: u64 = 0
+    let request = Request {}
+    let sized = false
+    let encodings: str = "identity"
+    let .Some(first) = take_line(input, mut at)? else { return .None }
+    loop {
+        let .Some(line) = take_line(input, mut at)? else { return .None }
+        if line.is_empty() { break }
+        let colon = line.find_byte(0, line.len(), ':')
+        if colon == line.len() || !is_token(line[..colon]) { fail BadRequest {} }
+        let name = text(line[..colon])?
+        let value = text(std.bytes.trim_ascii(line[colon + 1..]))?
+        match std.text.ascii_lower_str(name) {
+            // Firecracker refuses any request that another HTTP implementation
+            // could read as having a body.
+            "transfer-encoding" => { fail BadRequest {} }
+            "content-length" => {
+                if sized || value != "0" { fail BadRequest {} }
+                sized = true
+            }
+            "accept" => {
+                if value == "application/json" { request.json = true }
+                if value == "text/plain" { request.json = false }
+            }
+            "accept-encoding" => { encodings = value }
+            "x-metadata-token" | "x-aws-ec2-metadata-token" => { request.token = .Some(value) }
+            "x-metadata-token-ttl-seconds" | "x-aws-ec2-metadata-token-ttl-seconds" => { request.ttl = .Some((name, value)) }
+            "x-forwarded-for" => { request.forwarded = .Some(name) }
+            _ => {}
+        }
+    }
+    request.read_first_line(first)?
+    check_encodings(encodings)?
+    .Some((request, at))
+}
+
+/// Fails if the client rules out a response as it is, for we don't compress.
+priv fn check_encodings(accepted: str) fails { BadRequest } {
+    if accepted.is_empty() { fail BadRequest {} }
+    for encoding in accepted.split(",") {
+        let refused = encoding.trim() == "identity;q=0" || encoding.trim() == "*;q=0" && !accepted.contains("identity")
+        if refused { fail BadRequest { why: "Invalid value. Key:Accept-Encoding; Value:$encoding" } }
+    }
+}
+
+/// Reads `METHOD target HTTP/1.x`.
+priv fn Request.read_first_line(mut r: Request, line: [u8]) fails { BadRequest } {
+    if line.len() < REQUEST_LINE_MIN { fail BadRequest {} }
+    let method_end = line.find_byte(0, line.len(), ' ')
+    r.method = match text(line[..method_end])? {
+        "GET" => .Get
+        "PUT" => .Put
+        "PATCH" | "DELETE" => .Unsupported
+        _ => { fail BadRequest { status: 501, why: "Unsupported HTTP method." } }
+    }
+    let target_start = std.num.min(method_end + 1, line.len())
+    let target_end = line.find_byte(target_start, line.len(), ' ')
+    let target = text(line[target_start..target_end])?
+    if target.is_empty() { fail BadRequest { why: "Empty URI not allowed." } }
+    r.path = path_of(target)
+    r.version = text(line[std.num.min(target_end + 1, line.len())..])?
+    if r.version != "HTTP/1.0" && r.version != "HTTP/1.1" {
+        fail BadRequest { status: 501, why: "Unsupported HTTP version." }
+    }
+}
+
+/// The path in a request target such as `/a` or `http://host/a`.
+priv fn path_of(target: str) -> str {
+    if target.starts_with("/") { return target.clone() }
+    if !target.starts_with("http://") { return "" }
+    let slash = target.find_from("/", 7) ?? target.len()
+    target[slash..target.len()].clone()
+}
+
+/// Takes the line at `at`, without its CRLF, or `.None` if its end hasn't
+/// arrived. A CR or LF alone ends a line for some HTTP implementations and not
+/// for others, so it's refused.
+priv fn take_line(input: [u8], mut at: u64) -> Option<[u8]> fails { BadRequest } {
+    let end = input.find(at, input.len(), b"\r\n")
+    let line = input[at..end]
+    let whole = end < input.len()
+    // The LF of this last CR may be on its way.
+    let settled = if !whole && line.ends_with(b"\r") { line[..line.len() - 1] } else { line }
+    for byte in settled {
+        if byte == '\r' || byte == '\n' { fail BadRequest {} }
+    }
+    if !whole { return .None }
+    at = end + 2
+    .Some(line)
+}
+
+/// Whether `name` may name a header (RFC 9110, 5.6.2).
+priv fn is_token(name: [u8]) -> bool {
+    let marks = b"!#$%&'*+-.^_`|~"
+    for byte in name {
+        let letter = byte | 0x20
+        let known = letter >= 'a' && letter <= 'z' || byte >= '0' && byte <= '9'
+        if !known && std.bytes.find_byte(marks, 0, marks.len(), byte) == marks.len() { return false }
+    }
+    !name.is_empty()
+}
+
+priv fn text(bytes: [u8]) -> str fails { BadRequest } {
+    match try std.bytes.to_str(bytes) {
+        .Ok(s) => s
+        .Err(_) => { fail BadRequest {} }
+    }
+}
+
+pub struct Response {
+    priv status: u16 = 200
+    priv version: str = "HTTP/1.1"
+    priv json: bool = false
+    /// Further header lines, each with its CRLF.
+    priv headers: str = ""
+    priv body: str
+}
+
+/// Writes `r` as Firecracker's HTTP server does.
+pub fn Response.encode(r: Response) -> Vec<u8> {
+    let kind = if r.json { "application/json" } else { "text/plain" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${r.version} ${r.status} \r\nServer: Firecracker API\r\nConnection: keep-alive\r\n${r.headers}")
+    out.push_str("Content-Type: $kind\r\nContent-Length: ${r.body.len()}\r\n\r\n${r.body}")
+    out.into_vec()
+}

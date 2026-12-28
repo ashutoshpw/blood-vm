@@ -1,0 +1,159 @@
+/// Finds out where the parts of an x86-64 Linux kernel file go. Handles
+/// uncompressed ELF files (`vmlinux`) and `bzImage` files.
+namespace vmm.x86
+
+@derive(Copy, Eq, Show)
+pub enum KernelError { NotAKernel, Truncated, Malformed, TooLow, No64BitEntry }
+
+/// How the kernel expects to be entered.
+@derive(Copy, Eq, Show)
+pub enum Protocol {
+    /// Xen's PVH protocol: 32-bit protected mode.
+    Pvh
+    /// Linux's 64-bit boot protocol.
+    Linux64
+}
+
+/// `len` bytes at offset `from` of the file go to guest address `at`.
+@derive(Copy, Eq, Show)
+pub struct Piece { pub at: u64, pub from: u64, pub len: u64 }
+
+pub struct Kernel {
+    pub entry: u64
+    pub protocol: Protocol
+    pub pieces: Vec<Piece>
+    /// The first address past the kernel once it runs, zeroed data included.
+    pub end: u64
+    /// A bzImage's setup header, for the zero page.
+    pub setup: Vec<u8> = []
+}
+
+const EHDR_SIZE: u64 = 64
+const PHDR_SIZE: u64 = 56
+const PT_LOAD: u32 = 1
+const PT_NOTE: u32 = 4
+/// `XEN_ELFNOTE_PHYS32_ENTRY`: the kernel's PVH entry point.
+const NOTE_PVH_ENTRY: u32 = 18
+/// More than any kernel has, to bound the work on a broken file.
+const MAX_PHDRS: u64 = 128
+const MAX_NOTES_SIZE: u64 = 0x1_0000
+
+/// Offsets in a bzImage, which match those in the zero page.
+const SETUP: u64 = 0x1f1
+const SETUP_MAX: u64 = 123
+const SETUP_JUMP: u64 = 0x201
+const SETUP_MAGIC: u64 = 0x202
+const SETUP_VERSION: u64 = 0x206
+const SETUP_LOADFLAGS: u64 = 0x211
+const SETUP_CODE32: u64 = 0x214
+const SETUP_XLOADFLAGS: u64 = 0x236
+const SETUP_PREFERRED: u64 = 0x258
+const SETUP_INIT_SIZE: u64 = 0x260
+const BZIMAGE_HEAD: u64 = SETUP + SETUP_MAX
+const LOADED_HIGH: u8 = 1
+const XLF_KERNEL_64: u16 = 1
+const ENTRY_64: u64 = 0x200
+
+/// Examines a kernel file of `size` bytes. `read(at, len)` returns that part of
+/// the file, or less if the file can't be read that far.
+pub fn Kernel.examine(size: u64, read: (u64, u64) -> Vec<u8>) -> Kernel fails { KernelError } {
+    let head = read(0, std.num.min(size, BZIMAGE_HEAD))
+    if head.len() >= EHDR_SIZE && std.bytes.eq(head[0..4], b"\x7fELF") {
+        elf(size, head, read)?
+    } else if head.len() == BZIMAGE_HEAD && std.bytes.eq(head[SETUP_MAGIC..SETUP_MAGIC + 4], b"HdrS") {
+        bzimage(size, head)?
+    } else {
+        fail .NotAKernel
+    }
+}
+
+priv fn elf(size: u64, head: [u8], read: (u64, u64) -> Vec<u8>) -> Kernel fails { KernelError } {
+    // 64-bit, little-endian, for x86-64.
+    if head[4] != 2 || head[5] != 1 || std.bytes.load_u16_le(head, 18) != 62 { fail .NotAKernel }
+    let entry = std.bytes.load_u64_le(head, 24)
+    let table = std.bytes.load_u64_le(head, 32)
+    let count = std.bytes.load_u16_le(head, 56).to_u64()
+    if std.bytes.load_u16_le(head, 54).to_u64() != PHDR_SIZE || table < EHDR_SIZE || count > MAX_PHDRS { fail .Malformed }
+    if entry < HIGH_MEMORY { fail .TooLow }
+
+    let phdrs = whole(size, Piece { at: 0, from: table, len: count * PHDR_SIZE }, read)?
+    let k = Kernel { entry, protocol: .Linux64, pieces: [], end: 0 }
+    for i in 0..count {
+        let p = phdrs[i * PHDR_SIZE..(i + 1) * PHDR_SIZE]
+        let kind = std.bytes.load_u32_le(p, 0)
+        let piece = Piece { at: std.bytes.load_u64_le(p, 24), from: std.bytes.load_u64_le(p, 8), len: std.bytes.load_u64_le(p, 32) }
+        if kind == PT_NOTE {
+            if piece.len > MAX_NOTES_SIZE { fail .Malformed }
+            if pvh_entry(whole(size, piece, read)?)? is .Some(at) {
+                k.entry = at
+                k.protocol = .Pvh
+            }
+        }
+        if kind != PT_LOAD || piece.len == 0 { continue }
+        let in_memory = std.bytes.load_u64_le(p, 40)
+        if !fits(size, piece) { fail .Truncated }
+        if in_memory < piece.len || in_memory > u64.MAX - piece.at { fail .Malformed }
+        // Everything lower holds what the monitor tells the kernel.
+        if piece.at < HIGH_MEMORY { fail .TooLow }
+        k.end = std.num.max(k.end, piece.at + in_memory)
+        k.pieces.push(piece)
+    }
+    if k.pieces.is_empty() { fail .Malformed }
+    k
+}
+
+priv fn fits(size: u64, p: Piece) -> bool { p.from <= size && p.len <= size - p.from }
+
+/// Reads all of `p`.
+priv fn whole(size: u64, p: Piece, read: (u64, u64) -> Vec<u8>) -> Vec<u8> fails { KernelError } {
+    if !fits(size, p) { fail .Truncated }
+    let got = read(p.from, p.len)
+    if got.len() != p.len { fail .Truncated }
+    got
+}
+
+/// The PVH entry point, if one of `notes` names it. A note is three words, a
+/// name and a description, the last two padded to four bytes.
+priv fn pvh_entry(notes: [u8]) -> Option<u64> fails { KernelError } {
+    let r = std.bytes.Reader.new(notes)
+    loop {
+        let .Some(name_len) = r.u32_le() else { return .None }
+        let .Some(len) = r.u32_le() else { return .None }
+        let .Some(kind) = r.u32_le() else { return .None }
+        let .Some(name) = r.take(padded(name_len)) else { return .None }
+        let is_entry = kind == NOTE_PVH_ENTRY && name_len == 4 && std.bytes.eq(name, b"Xen\x00")
+        let .Some(description) = r.take(padded(len)) else { return .None }
+        if is_entry {
+            if len < 4 { fail .Malformed }
+            return .Some(std.bytes.load_u32_le(description, 0).to_u64())
+        }
+    }
+}
+
+priv fn padded(len: u32) -> u64 { (len.to_u64() + 3) & ~3 }
+
+priv fn bzimage(size: u64, head: [u8]) -> Kernel fails { KernelError } {
+    let version = std.bytes.load_u16_le(head, SETUP_VERSION)
+    if version < 0x200 || head[SETUP_LOADFLAGS] & LOADED_HIGH == 0 { fail .Malformed }
+    if version < 0x20c || std.bytes.load_u16_le(head, SETUP_XLOADFLAGS) & XLF_KERNEL_64 == 0 { fail .No64BitEntry }
+    // Zero means four, for the sake of very old kernels. The boot sector is extra.
+    let sectors = if head[SETUP] == 0 { 4 } else { head[SETUP].to_u64() }
+    let from = (sectors + 1) * 512
+    if from >= size { fail .Truncated }
+    let at = std.bytes.load_u32_le(head, SETUP_CODE32).to_u64()
+    if at < HIGH_MEMORY { fail .TooLow }
+    let len = size - from
+    // The kernel unpacks itself at its preferred address, if that is higher.
+    let home = std.num.max(at, std.bytes.load_u64_le(head, SETUP_PREFERRED))
+    let room = std.num.max(len, std.bytes.load_u32_le(head, SETUP_INIT_SIZE).to_u64())
+    if room > u64.MAX - home { fail .Malformed }
+    // The header ends where its own jump instruction lands.
+    let setup_end = std.num.min(SETUP_MAGIC + head[SETUP_JUMP].to_u64(), BZIMAGE_HEAD)
+    Kernel {
+        entry: at + ENTRY_64
+        protocol: .Linux64
+        pieces: [Piece { at, from, len }]
+        end: home + room
+        setup: head[SETUP..setup_end].to_vec()
+    }
+}

@@ -1,0 +1,29 @@
+/// What device models may ask of the host. Each request names guest memory
+/// directly, so a backend can move data without an intermediate copy.
+namespace vmm
+
+/// A disk image the host opened, by the backend's own handle.
+@derive(Copy, Eq, Show)
+pub struct DiskId { pub id: u32 }
+
+/// The host couldn't complete a transfer.
+@derive(Copy, Eq, Show)
+pub enum DiskError { Failed, Address { bad: BadAddress } }
+
+pub shareable service Disk {
+    /// Fills `into` from byte `offset`.
+    fn read(disk: DiskId, offset: u64, into: [virtio.Segment]) -> () fails { DiskError }
+    /// Writes `from` at byte `offset`.
+    fn write(disk: DiskId, offset: u64, from: [virtio.Segment]) -> () fails { DiskError }
+    /// Makes every completed write durable.
+    fn flush(disk: DiskId) -> () fails { DiskError }
+}
+
+/// The host gave no random bytes.
+@derive(Copy, Eq, Show)
+pub struct NoRandom {}
+
+pub shareable service Random {
+    /// Fills `into` with cryptographically secure bytes.
+    fn fill(into: [virtio.Segment]) -> () fails { BadAddress, NoRandom }
+}

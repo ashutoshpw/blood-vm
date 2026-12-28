@@ -1,0 +1,164 @@
+/// The state every virtio device shares: identity, negotiation and queues.
+///
+/// `Device` knows nothing about what it carries. `store` reports what the
+/// driver asked for, and the machine lets the right model serve the queue. A
+/// model therefore needs only the host services it uses.
+namespace vmm.virtio
+
+pub const F_EVENT_IDX: u64 = 1 << 29
+pub const F_VERSION_1: u64 = 1 << 32
+
+const DRIVER_OK: u32 = 4
+const FEATURES_OK: u32 = 8
+const NEEDS_RESET: u32 = 0x40
+
+/// The device used buffers.
+pub const INTERRUPT_QUEUE: u32 = 1
+const INTERRUPT_CONFIG: u32 = 2
+
+/// Virtio device IDs (virtio 1.2, section 5).
+pub const ID_NET: u32 = 1
+pub const ID_BLOCK: u32 = 2
+pub const ID_RNG: u32 = 4
+pub const ID_BALLOON: u32 = 5
+pub const ID_VSOCK: u32 = 19
+pub const ID_MEM: u32 = 24
+pub const ID_PMEM: u32 = 27
+
+/// What a register store asks the model to do.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Nothing
+    /// The driver queued buffers on `queue`.
+    Notify { queue: u64 }
+    /// The driver is ready; queues may be used from now on.
+    Activate
+    Reset
+    /// The driver stored to configuration space.
+    Config { at: u64, size: u8, value: u64 }
+}
+
+pub struct Device {
+    pub kind: u32
+    /// This device's interrupt line.
+    pub line: u32
+    /// Offered features.
+    pub features: u64
+    /// Configuration space as the driver reads it.
+    pub config: Vec<u8>
+    pub queues: Vec<Queue>
+    pub status: u32 = 0
+    pub interrupt: u32 = 0
+    /// Features the driver accepted.
+    pub acked: u64 = 0
+    pub offered_page: u32 = 0
+    pub acked_page: u32 = 0
+    pub selected: u32 = 0
+    pub generation: u32 = 0
+}
+
+/// A device of `kind` with one queue per entry of `queues`, its largest size.
+pub fn Device.new(kind: u32, line: u32, features: u64, move config: Vec<u8>, queues: [u16]) -> Device {
+    let empty: Vec<Queue> = []
+    for size in queues { empty.push(Queue.new(size)) }
+    Device { kind, line, config, features: F_VERSION_1 | F_EVENT_IDX | features, queues: empty }
+}
+
+/// Withdraws event indexes, which Firecracker offers only for disks and networks.
+pub fn Device.without_event_index(move d: Device) -> Device {
+    d.features &= ~F_EVENT_IDX
+    d
+}
+
+pub fn Device.is_active(d: Device) -> bool { d.status & DRIVER_OK != 0 && d.status & NEEDS_RESET == 0 }
+pub fn Device.accepted(d: Device, feature: u64) -> bool { d.acked & feature != 0 }
+
+/// Whether some queue waits to be served again although nobody will notify.
+pub fn Device.is_unfinished(d: Device) -> bool { d.is_active() && d.queues.any { q => q.unfinished } }
+
+/// Which queues those are.
+pub fn Device.unfinished(d: Device) -> Vec<u64> { if d.is_unfinished() { [i for i in 0..d.queues.len() if d.queues[i].unfinished] } else { [] } }
+
+/// How often `serve` goes back to a queue that never gets empty.
+const ROUNDS: u64 = 2
+
+/// Lets `serve` drain queue `index`, then interrupts the driver if it wants
+/// that. `serve` must pop until the queue is empty, it can't go on, or it took
+/// as many requests as the queue holds; it returns whether to call it again for
+/// buffers that are left or arrive meanwhile. A driver that adds them as fast as
+/// they are served must not keep the device's lock for good, so after some
+/// rounds the queue is left `unfinished`.
+pub fn Device.serve(mut d: Device, index: u64, serve: |mut Queue| -> Result<bool, Broken>) needs { vmm.Ram, vmm.Irq } {
+    d.drain(index, serve)
+    d.report(index)
+}
+
+/// `serve` without the interrupt, which `report` must make up for.
+pub fn Device.drain(mut d: Device, index: u64, serve: |mut Queue| -> Result<bool, Broken>) needs { vmm.Ram, vmm.Irq } {
+    if !d.is_active() || index >= d.queues.len() || !d.queues[index].is_valid() { return }
+    d.queues[index].unfinished = false
+    try {
+        let more = true
+        for _ in 0..ROUNDS {
+            let again = match serve(mut d.queues[index]) { .Ok(more) => more, .Err(broken) => fail broken }
+            more = again && d.queues[index].enable_notify()?
+            if !more { break }
+        }
+        d.queues[index].unfinished = more
+    } catch {
+        _ => d.stop()
+    }
+}
+
+/// Interrupts the driver if it wants to know of the buffers used since the last
+/// report.
+pub fn Device.report(mut d: Device, index: u64) needs { vmm.Ram, vmm.Irq } {
+    if !d.is_active() || index >= d.queues.len() || !d.queues[index].is_valid() { return }
+    match try d.queues[index].should_interrupt() {
+        .Ok(wanted) => if wanted { d.signal(INTERRUPT_QUEUE) }
+        .Err(_) => d.stop()
+    }
+}
+
+/// Buffers used since the last report.
+pub fn Device.unreported(d: Device, index: u64) -> u16 { d.queues[index].next_used.wrapping_sub(d.queues[index].signalled) }
+
+/// Asks the driver to notify of the next buffer on queue `index`. Returns true
+/// if one arrived meanwhile.
+pub fn Device.enable_notify(mut d: Device, index: u64) -> bool needs { vmm.Ram, vmm.Irq } {
+    let raced = false
+    d.drain(index) { mut q => try { raced = q.enable_notify()?; false } }
+    raced
+}
+
+/// Stops the device until the driver resets it (virtio 1.2, 2.1.2).
+pub fn Device.stop(mut d: Device) needs { vmm.Irq } {
+    d.status |= NEEDS_RESET
+    d.show()
+    d.signal(INTERRUPT_CONFIG)
+}
+
+/// Replaces configuration space and tells the driver.
+pub fn Device.set_config(mut d: Device, move config: Vec<u8>) needs { vmm.Irq } {
+    d.config = config
+    d.generation = d.generation.wrapping_add(1)
+    d.show()
+    if d.is_active() { d.signal(INTERRUPT_CONFIG) }
+}
+
+fn Device.signal(mut d: Device, why: u32) needs { vmm.Irq } {
+    d.interrupt |= why
+    vmm.Irq.show(d.line, INTERRUPT_STATUS, d.interrupt)
+    vmm.Irq.raise(d.line)
+}
+
+/// Returns the device to its state before the driver found it.
+pub fn Device.reset(mut d: Device) {
+    for i in 0..d.queues.len() { d.queues[i] = Queue.new(d.queues[i].max_size) }
+    d.status = 0
+    d.interrupt = 0
+    d.acked = 0
+    d.offered_page = 0
+    d.acked_page = 0
+    d.selected = 0
+}

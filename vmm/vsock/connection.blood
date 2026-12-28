@@ -1,0 +1,212 @@
+/// One connection between a guest port and a host stream: its life cycle and
+/// its flow control.
+namespace vmm.vsock
+
+/// What we promise to buffer for the guest on each connection, so also the most
+/// memory a connection can cost.
+const BUFFER: u64 = 64 << 10
+/// Tell the guest about freed room before it believes less than this is left.
+const LOW_ROOM: u32 = 4 << 10
+/// How long the guest may take to answer a request or finish a shutdown.
+const PATIENCE_NS: u64 = 2_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// The host wants in and the guest hasn't answered.
+    Requested
+    /// The guest wants in. We accepted, but it hasn't heard yet.
+    Accepted
+    Open
+    /// The host stream ended. The guest should reset the connection now.
+    HostClosed
+    /// Only a reset packet to the guest is left to send.
+    Dead
+}
+
+pub struct Connection {
+    pub hub: vmm.StreamHub
+    pub stream: vmm.StreamId
+    pub host_port: u32
+    pub guest_port: u32
+    pub state: State
+    /// The request or response that opens the connection is still to be sent.
+    pub greet: bool = true
+    pub guest_receives: bool = true
+    pub guest_sends: bool = true
+    /// Bytes from the guest that the host stream had no room for.
+    pub backlog: std.bytes.Bytes
+    /// Bytes from the guest the host stream took, and what we last told the
+    /// guest about that. Like every counter here, they wrap by design.
+    pub forwarded: u32 = 0
+    pub told: u32 = 0
+    pub owes_credit: bool = false
+    /// The guest's side of the same account.
+    pub guest_buffer: u32 = 0
+    pub guest_forwarded: u32 = 0
+    pub sent: u32 = 0
+    /// The guest has no room, and we asked it to say when that changes.
+    pub asked_credit: bool = false
+    /// The host stream may have something to read.
+    pub readable: bool = false
+    /// When to give up on the guest; zero for never.
+    pub deadline: u64 = 0
+    /// Already in the queue of connections with something for the guest.
+    pub queued: bool = false
+}
+
+/// How much the guest can still take: nothing if it shrank its buffer below
+/// what is under way. A hostile guest can make this any number, which hurts only
+/// itself.
+priv fn Connection.credit(c: Connection) -> u32 {
+    let pending = c.sent.wrapping_sub(c.guest_forwarded)
+    if pending < c.guest_buffer { c.guest_buffer - pending } else { 0 }
+}
+
+/// Whether `next_packet` would have something to say.
+pub fn Connection.has_news(c: Connection) -> bool {
+    c.state is .Dead || c.greet || c.owes_credit || c.can_read()
+}
+
+priv fn Connection.can_read(c: Connection) -> bool {
+    c.readable && c.state is .Open && c.guest_receives && (c.credit() > 0 || !c.asked_credit)
+}
+
+/// Gives the connection up. The guest hears of it in the next packet.
+pub fn Connection.kill(mut c: Connection) {
+    c.state = .Dead
+    c.backlog = std.bytes.Bytes.new()
+}
+
+/// The next packet for the guest. Any data goes straight to `room`, which must
+/// not be empty.
+pub fn Connection.next_packet(mut c: Connection, room: [vmm.virtio.Segment], now: u64) -> Option<Header> needs { vmm.Streams } {
+    let .Some((op, len)) = c.next_op(room, now) else { return .None }
+    // Every packet carries the count, so any of them settles the debt.
+    c.told = c.forwarded
+    c.owes_credit = false
+    .Some(Header {
+        src_cid: HOST_CID
+        // The muxer fills in the guest's own address.
+        dst_cid: 0
+        src_port: c.host_port
+        dst_port: c.guest_port
+        len
+        op
+        flags: if op == OP_SHUTDOWN { DONE_RECEIVING | DONE_SENDING } else { 0 }
+        buf_alloc: BUFFER.to_u32()
+        fwd_cnt: c.forwarded
+    })
+}
+
+priv fn Connection.next_op(mut c: Connection, room: [vmm.virtio.Segment], now: u64) -> Option<(u16, u32)> needs { vmm.Streams } {
+    if c.state is .Dead { return .Some((OP_RST, 0)) }
+    if c.greet {
+        c.greet = false
+        if c.state is .Accepted {
+            c.state = .Open
+            return .Some((OP_RESPONSE, 0))
+        }
+        c.deadline = now + PATIENCE_NS
+        return .Some((OP_REQUEST, 0))
+    }
+    if c.can_read() {
+        let credit = c.credit()
+        if credit == 0 {
+            c.asked_credit = true
+            return .Some((OP_CREDIT_REQUEST, 0))
+        }
+        match try vmm.Streams.read(c.stream, vmm.virtio.first(room, std.num.min(credit.to_u64(), MAX_DATA))) {
+            .Ok(0) => {
+                c.state = .HostClosed
+                c.deadline = now + PATIENCE_NS
+                return .Some((OP_SHUTDOWN, 0))
+            }
+            .Ok(n) => {
+                c.sent = c.sent.wrapping_add(n.to_u32())
+                return .Some((OP_RW, n.to_u32()))
+            }
+            .Err(.Blocked) => { c.readable = false }
+            .Err(_) => {
+                c.kill()
+                return .Some((OP_RST, 0))
+            }
+        }
+    }
+    if c.owes_credit { .Some((OP_CREDIT_UPDATE, 0)) } else { .None }
+}
+
+/// Handles a packet from the guest. A packet that makes no sense in the
+/// current state is ignored.
+pub fn Connection.handle(mut c: Connection, h: Header, data: [vmm.virtio.Segment], now: u64) needs { vmm.Ram, vmm.Streams } {
+    c.guest_buffer = h.buf_alloc
+    c.guest_forwarded = h.fwd_cnt
+    if c.credit() > 0 { c.asked_credit = false }
+    match h.op {
+        OP_RESPONSE if c.state is .Requested && !c.greet => {
+            c.state = .Open
+            c.deadline = 0
+            // A new stream has room for a dozen bytes unless its peer is gone.
+            let ack = "OK ${c.host_port}\n"
+            if !((try vmm.Streams.send(c.stream, std.bytes.of_str(ack))) is .Ok(n) && n == ack.len()) { c.kill() }
+        }
+        OP_RW if c.state is .Open && c.guest_sends => c.forward(data)
+        OP_SHUTDOWN if c.state is .Open => {
+            if h.flags & DONE_RECEIVING != 0 { c.guest_receives = false }
+            if h.flags & DONE_SENDING != 0 { c.guest_sends = false }
+            if !c.guest_receives && !c.guest_sends {
+                if c.backlog.is_empty() { c.kill() } else if c.deadline == 0 { c.deadline = now + PATIENCE_NS }
+            }
+        }
+        OP_CREDIT_REQUEST if c.state is .Open | .Accepted && c.guest_sends => { c.owes_credit = true }
+        _ => {}
+    }
+}
+
+/// Passes guest data to the host stream, and keeps what doesn't fit there.
+priv fn Connection.forward(mut c: Connection, data: [vmm.virtio.Segment]) needs { vmm.Ram, vmm.Streams } {
+    let len = vmm.virtio.total(data)
+    if len == 0 { return }
+    let written: u64 = 0
+    if c.backlog.is_empty() {
+        match try vmm.Streams.write(c.stream, data) {
+            .Ok(n) => { written = n }
+            .Err(.Blocked) => {}
+            .Err(_) => return c.kill()
+        }
+        c.count_forwarded(written)
+    }
+    let left = len - written
+    if left == 0 { return }
+    // A guest that keeps to its credit always fits.
+    if left > BUFFER - c.backlog.len() { return c.kill() }
+    match try vmm.virtio.gather(vmm.virtio.cut(data, written, left), left) {
+        .Ok(bytes) => {
+            if c.backlog.is_empty() { vmm.Streams.watch_writable(c.hub, c.stream, true) }
+            c.backlog.push_bytes(bytes)
+        }
+        .Err(_) => c.kill()
+    }
+}
+
+/// Writes out the backlog as far as the host stream has room again.
+pub fn Connection.flush(mut c: Connection) needs { vmm.Streams } {
+    while !c.backlog.is_empty() {
+        match try vmm.Streams.send(c.stream, c.backlog.view_of()) {
+            .Ok(n) => {
+                c.backlog.consume(n)
+                c.count_forwarded(n)
+            }
+            .Err(.Blocked) => return
+            .Err(_) => return c.kill()
+        }
+    }
+    vmm.Streams.watch_writable(c.hub, c.stream, false)
+    // The guest closed long ago; only the backlog kept the connection.
+    if !c.guest_receives && !c.guest_sends { c.kill() }
+}
+
+priv fn Connection.count_forwarded(mut c: Connection, n: u64) {
+    c.forwarded = c.forwarded.wrapping_add(n.to_u32())
+    let believed = BUFFER.to_u32().wrapping_sub(c.forwarded.wrapping_sub(c.told))
+    if believed < LOW_ROOM { c.owes_credit = true }
+}

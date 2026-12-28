@@ -1,0 +1,156 @@
+/// The virtio block device (virtio 1.2, section 5.2).
+namespace vmm.block
+
+const SECTOR: u64 = 512
+const HEADER_SIZE: u64 = 16
+const ID_SIZE: u64 = 20
+/// The most data one request may move. Its buffers may repeat, so a short
+/// queue can ask for a whole disk. Linux stops at a few MiB by itself.
+const MAX_DATA: u64 = 32 << 20
+const TURN_NS: u64 = 100_000_000
+
+const F_SEG_MAX: u64 = 1 << 2
+const F_RO: u64 = 1 << 5
+const F_FLUSH: u64 = 1 << 9
+
+const T_IN: u32 = 0
+const T_OUT: u32 = 1
+const T_FLUSH: u32 = 4
+const T_GET_ID: u32 = 8
+
+const S_OK: u8 = 0
+const S_IOERR: u8 = 1
+const S_UNSUPP: u8 = 2
+
+pub const QUEUE_SIZE: u16 = 256
+/// Data buffers per request. A driver that isn't told sends one, so that 1 MiB
+/// from a page cache takes 256 requests. Two more hold the header and status.
+const SEG_MAX: u32 = QUEUE_SIZE.to_u32() - 2
+
+pub struct Block {
+    pub disk: vmm.DiskId
+    /// Size in bytes. A trailing partial sector is out of the guest's reach.
+    pub size: u64
+    pub read_only: bool = false
+    /// Offer `VIRTIO_BLK_F_FLUSH` and make flushes reach stable storage.
+    pub writeback: bool = false
+    /// What the guest reads as the serial number, at most 20 bytes.
+    pub id: str
+}
+
+pub fn Block.features(b: Block) -> u64 {
+    F_SEG_MAX | (if b.read_only { F_RO } else { 0 }) | (if b.writeback { F_FLUSH } else { 0 })
+}
+
+/// The capacity in sectors, the largest buffer (which nothing limits, so it has
+/// no feature bit) and the most buffers.
+pub fn Block.config(b: Block) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(16)
+    out.put_u64_le(0, b.size / SECTOR)
+    out.put_u32_le(12, SEG_MAX)
+    out.into_vec()
+}
+
+/// Serves queued requests until none is left or `limiter` runs dry, but only
+/// for one turn: whoever waits for the device or its thread must get one too.
+pub fn Block.serve(b: Block, mut q: vmm.virtio.Queue, mut limiter: vmm.RateLimiter) -> bool needs { vmm.Ram, vmm.Disk, vmm.Clock } fails { vmm.virtio.Broken } {
+    let end = vmm.Clock.now() + TURN_NS
+    for _ in 0..q.size {
+        let .Some(chain) = q.pop()? else { return true }
+        let .Some(written) = b.request(chain, mut limiter) else {
+            q.undo_pop()
+            return false
+        }
+        q.push(chain.head, written)?
+        if vmm.Clock.now() >= end { break }
+    }
+    true
+}
+
+/// Runs one request and returns how many bytes it wrote to the guest, or
+/// `.None` if the rate limiter puts it off.
+priv fn Block.request(b: Block, chain: vmm.virtio.Chain, mut limiter: vmm.RateLimiter) -> Option<u32> needs { vmm.Ram, vmm.Disk, vmm.Clock } {
+    // The last writable byte is the status. Without one there is no way to answer.
+    let room = chain.writable_len()
+    if room == 0 { return .Some(0) }
+    let data_room = room - 1
+    let status = S_OK
+    let filled: u64 = 0
+    try { filled = b.transfer(chain, data_room, mut limiter)? } catch {
+        Throttled {} => return .None
+        Refused { status: s } => { status = s }
+    }
+    let put = try vmm.virtio.scatter(chain.writable, data_room, [status])
+    .Some(match put {
+        // Reported length covers the whole buffer only if the data was filled.
+        .Ok(1) => (if filled == data_room { room } else { filled }).to_u32()
+        _ => 0
+    })
+}
+
+/// The request failed with virtio block `status`.
+@derive(Copy)
+priv struct Refused { pub status: u8 }
+
+/// The request must wait. Nothing was done yet.
+@derive(Copy)
+priv struct Throttled {}
+
+priv fn charge(mut limiter: vmm.RateLimiter, bytes: u64) needs { vmm.Clock } fails { Throttled } {
+    if !limiter.take(bytes) { fail Throttled {} }
+}
+
+priv fn Block.transfer(b: Block, chain: vmm.virtio.Chain, data_room: u64, mut limiter: vmm.RateLimiter) -> u64 needs { vmm.Ram, vmm.Disk, vmm.Clock } fails { Refused, Throttled } {
+    try {
+        let header = vmm.virtio.gather(chain.readable, HEADER_SIZE)?
+        if header.len() != HEADER_SIZE { fail Refused { status: S_IOERR } }
+        let kind = std.bytes.load_u32_le(header, 0)
+        let sector = std.bytes.load_u64_le(header, 8)
+        match kind {
+            T_IN => {
+                let offset = b.extent(sector, data_room)?
+                charge(mut limiter, data_room)?
+                vmm.Disk.read(b.disk, offset, vmm.virtio.first(chain.writable, data_room))?
+                data_room
+            }
+            T_OUT => {
+                let len = chain.readable_len() - HEADER_SIZE
+                if b.read_only { fail Refused { status: S_IOERR } }
+                let offset = b.extent(sector, len)?
+                charge(mut limiter, len)?
+                vmm.Disk.write(b.disk, offset, vmm.virtio.cut(chain.readable, HEADER_SIZE, len))?
+                0
+            }
+            T_FLUSH => {
+                charge(mut limiter, 0)?
+                if b.writeback { vmm.Disk.flush(b.disk)? }
+                0
+            }
+            T_GET_ID => {
+                charge(mut limiter, 0)?
+                if data_room < ID_SIZE { fail Refused { status: S_IOERR } }
+                let id = std.bytes.Bytes.zeroed(ID_SIZE)
+                id.copy_from_str(0, b.id, 0, std.num.min(b.id.len(), ID_SIZE))
+                vmm.virtio.scatter(chain.writable, 0, id.view_of())?
+            }
+            _ => {
+                charge(mut limiter, 0)?
+                fail Refused { status: S_UNSUPP }
+            }
+        }
+    } catch {
+        vmm.BadAddress { .. } => fail Refused { status: S_IOERR }
+        vmm.DiskError.Failed => fail Refused { status: S_IOERR }
+        vmm.DiskError.Address { .. } => fail Refused { status: S_IOERR }
+        Refused { status } => fail Refused { status }
+        Throttled {} => fail Throttled {}
+    }
+}
+
+/// The byte offset of `len` bytes at `sector`, if whole sectors on the disk and
+/// not too many.
+priv fn Block.extent(b: Block, sector: u64, len: u64) -> u64 fails { Refused } {
+    let sectors = b.size / SECTOR
+    if len % SECTOR != 0 || len > MAX_DATA || sector > sectors || len / SECTOR > sectors - sector { fail Refused { status: S_IOERR } }
+    sector * SECTOR
+}

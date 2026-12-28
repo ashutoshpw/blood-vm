@@ -1,0 +1,111 @@
+/// The PL061 GPIO controller. Its first pin is the power button: pressing it is
+/// how the host asks an arm64 guest to shut down.
+namespace vmm.gpio
+
+pub const POWER_PIN: u32 = 0
+const POWER: u8 = 1
+
+const DATA_END: u64 = 0x400
+const ID_START: u64 = 0xfd0
+/// The PL061's peripheral and PrimeCell identification registers.
+const ID: [u8; 12] = [0, 0, 0, 0, 0x61, 0x10, 0x04, 0, 0x0d, 0xf0, 0x05, 0xb1]
+
+/// Every register has one bit per pin.
+@derive(std.Json)
+pub struct Gpio {
+    priv levels: u8 = 0
+    /// Pins the guest drives itself.
+    priv outputs: u8 = 0
+    /// Pins that interrupt on a level rather than an edge.
+    priv on_level: u8 = 0
+    priv on_both_edges: u8 = 0
+    /// Pins that interrupt when high, or on a rising edge.
+    priv on_high: u8 = 0
+    priv enabled: u8 = 0
+    priv pending: u8 = 0
+    priv alternate: u8 = 0
+    /// The button stays down until the guest has seen it, however long it was paused.
+    priv pressed: bool = false
+}
+
+/// The guest uses the power pin as an output, so it can't see the button.
+@derive(Copy, Eq, Show)
+pub struct NoButton {}
+
+pub fn Gpio.new() -> Gpio { Gpio {} }
+
+/// Presses the power button. The guest's reading of the pin releases it.
+pub fn Gpio.press_power(mut g: Gpio, line: u32) needs { vmm.Irq } fails { NoButton } {
+    if g.outputs & POWER != 0 { fail NoButton {} }
+    g.pressed = true
+    g.drive_power(true, line)
+}
+
+pub fn Gpio.load(mut g: Gpio, at: u64, size: u8, line: u32) -> u64 needs { vmm.Irq } {
+    if !is_register(at, size) { return 0 }
+    if at < DATA_END {
+        let shown = g.levels & pins(at)
+        if g.pressed && pins(at) & ~g.outputs & POWER != 0 {
+            g.pressed = false
+            g.drive_power(false, line)
+        }
+        return shown.to_u64()
+    }
+    let value = match at {
+        0x400 => g.outputs
+        0x404 => g.on_level
+        0x408 => g.on_both_edges
+        0x40c => g.on_high
+        0x410 => g.enabled
+        0x414 => g.pending
+        0x418 => g.pending & g.enabled
+        0x420 => g.alternate
+        _ if at >= ID_START && at % 4 == 0 => ID[(at - ID_START) / 4]
+        _ => 0
+    }
+    value.to_u64()
+}
+
+pub fn Gpio.store(mut g: Gpio, at: u64, size: u8, value: u64, line: u32) needs { vmm.Irq } {
+    if !is_register(at, size) { return }
+    let bits = (value & 0xff).to_u8()
+    let before = g.pending & g.enabled
+    match at {
+        0x400 => { g.outputs = bits }
+        0x404 => { g.on_level = bits }
+        0x408 => { g.on_both_edges = bits }
+        0x40c => { g.on_high = bits }
+        0x410 => { g.enabled = bits }
+        0x41c => { g.pending &= ~bits }
+        0x420 => { g.alternate = bits }
+        _ => if at < DATA_END {
+            let written = pins(at) & g.outputs
+            g.levels = (g.levels & ~written) | (bits & written)
+        }
+    }
+    if at > 0x400 { g.settle(before, line) }
+}
+
+/// Moves the power pin and latches the edge if the guest waits for it.
+priv fn Gpio.drive_power(mut g: Gpio, high: bool, line: u32) needs { vmm.Irq } {
+    let before = g.pending & g.enabled
+    let was = g.levels & POWER != 0
+    g.levels = if high { g.levels | POWER } else { g.levels & ~POWER }
+    if high != was && g.on_level & POWER == 0 && (g.on_both_edges & POWER != 0 || high == (g.on_high & POWER != 0)) {
+        g.pending |= POWER
+    }
+    g.settle(before, line)
+}
+
+/// Recomputes level interrupts, which follow their pins, and signals any
+/// interrupt that wasn't visible `before`.
+priv fn Gpio.settle(mut g: Gpio, before: u8, line: u32) needs { vmm.Irq } {
+    g.pending = (g.pending & ~g.on_level) | (~(g.levels ^ g.on_high) & g.on_level)
+    if g.pending & g.enabled & ~before != 0 { vmm.Irq.raise(line) }
+}
+
+/// Registers are 8 bits wide in 32-bit slots.
+priv fn is_register(at: u64, size: u8) -> bool { at < 0x1000 && (size == 1 || size == 4 && at % 4 == 0) }
+
+/// The address of a data access picks the pins it touches.
+priv fn pins(at: u64) -> u8 { (at >> 2 & 0xff).to_u8() }

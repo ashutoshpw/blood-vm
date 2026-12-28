@@ -1,0 +1,19 @@
+/// What the memory devices may ask of the host. Addresses are guest physical.
+namespace vmm
+
+pub shareable service Reclaim {
+    /// Gives the host back the pages wholly inside a range. The guest may use
+    /// them again at any time, but what they held is lost.
+    fn discard(at: u64, len: u64) -> () fails { BadAddress }
+}
+
+/// The host couldn't change the guest's memory map.
+@derive(Copy, Eq, Show)
+pub struct SlotRefused { pub at: u64 }
+
+pub shareable service Slots {
+    /// Makes the hotpluggable memory slot at `at` reachable, for the guest and for devices.
+    fn attach(at: u64) -> () fails { SlotRefused }
+    /// Undoes `attach` and gives the host the memory back.
+    fn detach(at: u64) -> () fails { SlotRefused }
+}

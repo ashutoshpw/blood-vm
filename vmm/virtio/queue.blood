@@ -1,0 +1,251 @@
+/// Split virtqueues (virtio 1.2, section 2.7), as the device side sees them.
+namespace vmm.virtio
+
+const NEXT: u16 = 1
+const WRITE: u16 = 2
+const INDIRECT: u16 = 4
+const AVAIL_NO_INTERRUPT: u16 = 1
+
+/// The driver broke the queue protocol. The device must stop and set
+/// `NEEDS_RESET`; nothing the driver does can make the queue safe again.
+@derive(Copy, Eq, Show)
+pub enum Broken {
+    /// The driver claims more pending buffers than the queue holds.
+    AvailIndex
+    DescriptorIndex
+    /// The chain is longer than the queue, so it must loop.
+    Loop
+    /// A device-readable buffer follows a device-writable one.
+    Order
+    /// This device never offers indirect descriptors.
+    Indirect
+    Address { at: u64, len: u64 }
+}
+
+/// Guest memory one descriptor names.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Segment { pub at: u64, pub len: u32 }
+
+/// One request: what the device reads, then what it writes.
+@derive(std.Json)
+pub struct Chain {
+    pub head: u16
+    pub readable: Vec<Segment>
+    pub writable: Vec<Segment>
+}
+
+pub fn Chain.readable_len(c: Chain) -> u64 { total(c.readable) }
+pub fn Chain.writable_len(c: Chain) -> u64 { total(c.writable) }
+
+/// The bytes `segments` cover together. Each length fits 32 bits and a chain
+/// has at most 32768 segments, so this can't overflow.
+pub fn total(segments: [Segment]) -> u64 {
+    let sum: u64 = 0
+    for s in segments { sum += s.len.to_u64() }
+    sum
+}
+
+pub struct Queue {
+    pub max_size: u16
+    pub size: u16
+    pub ready: bool = false
+    pub desc: u64 = 0
+    pub avail: u64 = 0
+    pub used: u64 = 0
+    pub next_avail: u16 = 0
+    pub next_used: u16 = 0
+    /// The used index when `should_interrupt` last answered.
+    pub signalled: u16 = 0
+    /// `VIRTIO_F_EVENT_IDX` was negotiated.
+    pub event_index: bool = false
+    /// `Device.serve` left requests behind: call it again soon.
+    pub unfinished: bool = false
+}
+
+pub fn Queue.new(max_size: u16) -> Queue { Queue { max_size, size: max_size } }
+
+/// Whether the driver's layout is one the device can use.
+pub fn Queue.is_valid(q: Queue) -> bool {
+    q.ready && q.size != 0 && q.size <= q.max_size && q.size & (q.size - 1) == 0
+        && q.desc % 16 == 0 && q.avail % 2 == 0 && q.used % 4 == 0
+}
+
+/// Takes the next request, or `.None` when the driver has queued nothing new.
+pub fn Queue.pop(mut q: Queue) -> Option<Chain> needs { vmm.Ram } fails { Broken } {
+    try {
+        // Pairs with the driver's release of the index: once it is visible, so
+        // are the ring entry and descriptors.
+        let pending = vmm.Ram.load16(at(q.avail, 2)?)?.wrapping_sub(q.next_avail)
+        if pending == 0 { return .None }
+        if pending > q.size { fail Broken.AvailIndex }
+        let slot = (q.next_avail & (q.size - 1)).to_u64()
+        let head = vmm.Ram.load16(at(q.avail, 4 + slot * 2)?)?
+        let chain = q.walk(head)?
+        q.next_avail = q.next_avail.wrapping_add(1)
+        .Some(chain)
+    } catch {
+        vmm.BadAddress { at, len } => fail Broken.Address { at, len }
+        e => fail e
+    }
+}
+
+/// Gives the last popped request back, to be popped again later.
+pub fn Queue.undo_pop(mut q: Queue) { q.next_avail = q.next_avail.wrapping_sub(1) }
+
+/// Returns request `head` to the driver with `written` bytes filled in.
+pub fn Queue.push(mut q: Queue, head: u16, written: u32) needs { vmm.Ram } fails { Broken } {
+    q.fill(0, head, written)?
+    q.publish(1)?
+}
+
+/// Writes the used entry `ahead` places past the last published one. The
+/// driver sees it after `publish`.
+pub fn Queue.fill(q: Queue, ahead: u16, head: u16, written: u32) needs { vmm.Ram } fails { Broken } {
+    try {
+        let slot = (q.next_used.wrapping_add(ahead) & (q.size - 1)).to_u64()
+        vmm.Ram.store32(at(q.used, 4 + slot * 8)?, head.to_u32())?
+        vmm.Ram.store32(at(q.used, 8 + slot * 8)?, written)?
+    } catch {
+        vmm.BadAddress { at, len } => fail Broken.Address { at, len }
+        e => fail e
+    }
+}
+
+/// Shows the driver the next `count` used entries, all at once.
+pub fn Queue.publish(mut q: Queue, count: u16) needs { vmm.Ram } fails { Broken } {
+    try {
+        q.next_used = q.next_used.wrapping_add(count)
+        // A release store: the driver sees the entries before the index.
+        vmm.Ram.store16(at(q.used, 2)?, q.next_used)?
+    } catch {
+        vmm.BadAddress { at, len } => fail Broken.Address { at, len }
+        e => fail e
+    }
+}
+
+/// Whether the requests pushed since the last call deserve an interrupt.
+pub fn Queue.should_interrupt(mut q: Queue) -> bool needs { vmm.Ram } fails { Broken } {
+    let old = q.signalled
+    let new = q.next_used
+    if old == new { return false }
+    q.signalled = new
+    try {
+        // The index store must be visible before the driver's wish is read, or
+        // both sides could wait for each other.
+        std.sync.fence(.SeqCst)
+        if !q.event_index { return vmm.Ram.load16(q.avail)? & AVAIL_NO_INTERRUPT == 0 }
+        let wanted = vmm.Ram.load16(at(q.avail, 4 + q.size.to_u64() * 2)?)?
+        new.wrapping_sub(wanted).wrapping_sub(1) < new.wrapping_sub(old)
+    } catch {
+        vmm.BadAddress { at, len } => fail Broken.Address { at, len }
+        e => fail e
+    }
+}
+
+/// Asks the driver to notify on its next buffer. Returns true if one arrived
+/// meanwhile, in which case the caller must keep popping.
+pub fn Queue.enable_notify(q: Queue) -> bool needs { vmm.Ram } fails { Broken } {
+    try {
+        if q.event_index { vmm.Ram.store16(at(q.used, 4 + q.size.to_u64() * 8)?, q.next_avail)? }
+        std.sync.fence(.SeqCst)
+        vmm.Ram.load16(at(q.avail, 2)?)? != q.next_avail
+    } catch {
+        vmm.BadAddress { at, len } => fail Broken.Address { at, len }
+        e => fail e
+    }
+}
+
+/// Asks the driver to notify on the next buffer it adds, although buffers it
+/// added before are still there. It must not be running.
+pub fn Queue.notify_of_more(q: Queue) needs { vmm.Ram } fails { Broken } {
+    if !q.event_index { return }
+    try { vmm.Ram.store16(at(q.used, 4 + q.size.to_u64() * 8)?, vmm.Ram.load16(at(q.avail, 2)?)?)? } catch {
+        vmm.BadAddress { at, len } => fail Broken.Address { at, len }
+        e => fail e
+    }
+}
+
+priv fn Queue.walk(q: Queue, head: u16) -> Chain needs { vmm.Ram } fails { Broken, vmm.BadAddress } {
+    let chain = Chain { head, readable: [], writable: [] }
+    let index = head
+    for _ in 0..q.size {
+        if index >= q.size { fail Broken.DescriptorIndex }
+        let desc = at(q.desc, index.to_u64() * 16)?
+        let start = vmm.Ram.load64(desc)?
+        // Length, flags and next come from one load, so they agree.
+        let rest = vmm.Ram.load64(at(desc, 8)?)?
+        let len = (rest & 0xffff_ffff).to_u32()
+        let flags = (rest >> 32 & 0xffff).to_u16()
+        if flags & INDIRECT != 0 { fail Broken.Indirect }
+        let segment = Segment { at: start, len }
+        if flags & WRITE != 0 {
+            chain.writable.push(segment)
+        } else if chain.writable.is_empty() {
+            chain.readable.push(segment)
+        } else {
+            fail Broken.Order
+        }
+        if flags & NEXT == 0 { return chain }
+        index = (rest >> 48).to_u16()
+    }
+    fail Broken.Loop
+}
+
+/// `base + offset`, refusing to wrap: the driver chose `base`.
+priv fn at(base: u64, offset: u64) -> u64 fails { Broken } {
+    if offset > u64.MAX - base { fail Broken.Address { at: base, len: offset } }
+    base + offset
+}
+
+/// Copies what the device reads from a chain, up to `limit` bytes.
+pub fn gather(segments: [Segment], limit: u64) -> Vec<u8> needs { vmm.Ram } fails { vmm.BadAddress } {
+    let out = std.bytes.Bytes.zeroed(std.num.min(total(segments), limit))
+    let done: u64 = 0
+    for s in segments {
+        let n = std.num.min(s.len.to_u64(), out.len() - done)
+        if n == 0 { continue }
+        vmm.Ram.read(s.at, mut out.slice_mut(done, done + n))?
+        done += n
+    }
+    out.into_vec()
+}
+
+/// Copies `data` into what the device writes, starting `skip` bytes in.
+/// Returns how much fitted.
+pub fn scatter(segments: [Segment], skip: u64, data: [u8]) -> u64 needs { vmm.Ram } fails { vmm.BadAddress } {
+    let to_skip = skip
+    let done: u64 = 0
+    for s in segments {
+        let len = s.len.to_u64()
+        if to_skip >= len { to_skip -= len; continue }
+        let n = std.num.min(len - to_skip, data.len() - done)
+        if n == 0 { break }
+        if to_skip > u64.MAX - s.at { fail vmm.BadAddress { at: s.at, len } }
+        vmm.Ram.write(s.at + to_skip, data[done..done + n])?
+        done += n
+        to_skip = 0
+    }
+    done
+}
+
+/// `segments` cut to cover at most `limit` bytes.
+pub fn first(segments: [Segment], limit: u64) -> Vec<Segment> { cut(segments, 0, limit) }
+
+/// The part of `segments` that starts `skip` bytes in and covers at most
+/// `limit` bytes.
+pub fn cut(segments: [Segment], skip: u64, limit: u64) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    let to_skip = skip
+    let left = limit
+    for s in segments {
+        let len = s.len.to_u64()
+        if to_skip >= len { to_skip -= len; continue }
+        let n = std.num.min(len - to_skip, left)
+        if n == 0 { break }
+        // A start that wraps names no memory; any access to it is refused.
+        out.push(Segment { at: s.at.wrapping_add(to_skip), len: n.to_u32() })
+        left -= n
+        to_skip = 0
+    }
+    out
+}

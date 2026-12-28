@@ -1,0 +1,8 @@
+/// The balloon in a snapshot, where it is saved whole.
+namespace vmm.balloon
+
+/// Continues with `saved`, which must have the same queues.
+pub fn Balloon.restore(mut b: Balloon, move saved: Balloon) fails { vmm.snapshot.Bad } {
+    if saved.jobs != b.jobs { fail .Contents }
+    b = saved
+}

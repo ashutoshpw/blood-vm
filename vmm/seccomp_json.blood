@@ -1,0 +1,95 @@
+/// JSON for the two enums Firecracker writes as a name, or as `{"name": number}`
+/// when a number belongs to it. Derived codecs spell that number differently.
+namespace vmm.seccomp
+
+impl std.Json for Action {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let word: (str, Option<u64>) = match x {
+            .Allow => ("allow", .None)
+            .Errno(code) => ("errno", .Some(code.to_u64()))
+            .KillThread => ("kill_thread", .None)
+            .KillProcess => ("kill_process", .None)
+            .Log => ("log", .None)
+            .Trace(tag) => ("trace", .Some(tag.to_u64()))
+            .Trap => ("trap", .None)
+        }
+        write_named(word.0, word.1, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Action fails { std.json.Bad } { std.Json.from_json_at<Action>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Action fails { std.json.Bad } {
+        let start = at
+        let (name, number) = read_named(bytes, mut at, depth)?
+        match number {
+            .None => match name {
+                "allow" => return .Allow
+                "kill_thread" => return .KillThread
+                "kill_process" => return .KillProcess
+                "log" => return .Log
+                "trap" => return .Trap
+                _ => {}
+            }
+            .Some(n) if n <= 0xffff => match name {
+                "errno" => return .Errno(n.to_u16())
+                "trace" => return .Trace(n.to_u16())
+                _ => {}
+            }
+            _ => {}
+        }
+        fail std.json.Bad { at: start, expected: "a seccomp action", found: .Other }
+    }
+    fn absent() -> Action fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a seccomp action", found: .Missing } }
+}
+
+impl std.Json for Op {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let word: (str, Option<u64>) = match x {
+            .Eq => ("eq", .None)
+            .Ge => ("ge", .None)
+            .Gt => ("gt", .None)
+            .Le => ("le", .None)
+            .Lt => ("lt", .None)
+            .MaskedEq(mask) => ("masked_eq", .Some(mask))
+            .Ne => ("ne", .None)
+        }
+        write_named(word.0, word.1, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Op fails { std.json.Bad } { std.Json.from_json_at<Op>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Op fails { std.json.Bad } {
+        let start = at
+        let (name, number) = read_named(bytes, mut at, depth)?
+        match number {
+            .None => match name {
+                "eq" => return .Eq
+                "ge" => return .Ge
+                "gt" => return .Gt
+                "le" => return .Le
+                "lt" => return .Lt
+                "ne" => return .Ne
+                _ => {}
+            }
+            .Some(mask) if name == "masked_eq" => return .MaskedEq(mask)
+            _ => {}
+        }
+        fail std.json.Bad { at: start, expected: "a comparison", found: .Other }
+    }
+    fn absent() -> Op fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a comparison", found: .Missing } }
+}
+
+priv fn write_named(name: str, number: Option<u64>, mut out: [u8], mut at: u64) {
+    match number {
+        .None => std.json.put_str(mut out, mut at, name)
+        .Some(n) => std.json.put(mut out, mut at, "{\"$name\":$n}")
+    }
+}
+
+priv fn read_named(bytes: [u8], mut at: u64, depth: u64) -> (str, Option<u64>) fails { std.json.Bad } {
+    let start = at
+    match std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)? {
+        .Str { value } => return (value.clone(), .None)
+        .Object { keys, values } if keys.len() == 1 => {
+            if values[0].as_u64() is .Some(n) { return (keys[0].clone(), .Some(n)) }
+        }
+        _ => {}
+    }
+    fail std.json.Bad { at: start, expected: "a name or {name: number}", found: .Other }
+}

@@ -1,0 +1,157 @@
+/// Layers that count what a device model asks of the host, so that the models
+/// themselves needn't.
+namespace vmm
+
+/// What one round of requests did.
+@derive(Copy, Eq, Show)
+pub struct DiskTally {
+    pub reads: u64 = 0
+    pub writes: u64 = 0
+    pub read_bytes: u64 = 0
+    pub write_bytes: u64 = 0
+    pub flushes: u64 = 0
+    pub fails: u64 = 0
+    pub read_ns: u64 = 0
+    pub write_ns: u64 = 0
+}
+
+pub shareable service DiskCount { fn tally() -> DiskTally }
+
+/// What the clock is running for. It is read only when that changes, so a round
+/// of like requests costs two readings however many they are.
+@derive(Copy, Eq)
+priv enum Busy { Idle, Reading, Writing }
+
+@derive(Copy)
+priv struct Round { count: DiskTally = DiskTally {}, busy: Busy = .Idle, since: u64 = 0 }
+
+priv fn Round.turn(mut r: Round, to: Busy) {
+    if r.busy == to { return }
+    let now = std.perf.now_ns()
+    match r.busy {
+        .Reading => { r.count.read_ns += now - r.since }
+        .Writing => { r.count.write_ns += now - r.since }
+        .Idle => {}
+    }
+    r.busy = to
+    r.since = now
+}
+
+/// Counts one round of requests, which ends with `tally`.
+pub layer Disk.Counted(): Disk, DiskCount needs { Disk } {
+    let round: std.sync.Mutex<Round> = new_round()
+    fn read(disk: DiskId, offset: u64, into: [virtio.Segment]) -> () fails { DiskError } {
+        round.with { mut r => r.turn(.Reading) }
+        let result = try Disk.read(disk, offset, into)
+        round.with { mut r =>
+            if result is .Ok(_) {
+                r.count.reads += 1
+                r.count.read_bytes += virtio.total(into)
+            } else { r.count.fails += 1 }
+        }
+        result?
+    }
+    fn write(disk: DiskId, offset: u64, from: [virtio.Segment]) -> () fails { DiskError } {
+        round.with { mut r => r.turn(.Writing) }
+        let result = try Disk.write(disk, offset, from)
+        round.with { mut r =>
+            if result is .Ok(_) {
+                r.count.writes += 1
+                r.count.write_bytes += virtio.total(from)
+            } else { r.count.fails += 1 }
+        }
+        result?
+    }
+    fn flush(disk: DiskId) -> () fails { DiskError } {
+        round.with { mut r => r.turn(.Idle) }
+        let result = try Disk.flush(disk)
+        round.with { mut r => if result is .Ok(_) { r.count.flushes += 1 } else { r.count.fails += 1 } }
+        result?
+    }
+    fn tally() -> DiskTally {
+        round.with { mut r =>
+            r.turn(.Idle)
+            r.count
+        }
+    }
+}
+
+priv fn new_round() -> std.sync.Mutex<Round> { std.sync.Mutex.new(Round {}) }
+
+@derive(Copy, Eq, Show)
+pub struct RandomTally {
+    pub bytes: u64 = 0
+    pub fails: u64 = 0
+    /// Those of the failures that were the host's.
+    pub host_fails: u64 = 0
+}
+
+pub shareable service RandomCount { fn tally() -> RandomTally }
+
+pub layer Random.Counted(): Random, RandomCount needs { Random } {
+    let count: std.sync.Mutex<RandomTally> = no_randomness()
+    fn fill(into: [virtio.Segment]) -> () fails { BadAddress, NoRandom } {
+        try {
+            Random.fill(into)?
+            count.with { mut c => { c.bytes += virtio.total(into) } }
+        } catch {
+            BadAddress { at, len } => {
+                count.with { mut c => { c.fails += 1 } }
+                fail BadAddress { at, len }
+            }
+            NoRandom {} => {
+                count.with { mut c => { c.fails += 1; c.host_fails += 1 } }
+                fail NoRandom {}
+            }
+        }
+    }
+    fn tally() -> RandomTally { count.with { mut c => c } }
+}
+
+priv fn no_randomness() -> std.sync.Mutex<RandomTally> { std.sync.Mutex.new(RandomTally {}) }
+
+/// What passed between one network device and its tap interface.
+@derive(Copy, Eq, Show, Default)
+pub struct NetTally {
+    pub sent: u64 = 0
+    pub sent_bytes: u64 = 0
+    pub send_fails: u64 = 0
+    pub received: u64 = 0
+    pub received_bytes: u64 = 0
+    pub receive_fails: u64 = 0
+}
+
+pub shareable service TapCount { fn tally() -> NetTally }
+
+/// Bytes include virtio's header.
+pub layer Tap.Counted(): Tap, TapCount needs { Tap } {
+    let count: std.sync.Mutex<NetTally> = no_net_work()
+    fn send(tap: TapId, frame: [virtio.Segment]) -> () fails { TapError } {
+        let result = try Tap.send(tap, frame)
+        count.with { mut c =>
+            if result is .Ok(_) {
+                c.sent += 1
+                c.sent_bytes += virtio.total(frame)
+            } else { c.send_fails += 1 }
+        }
+        result?
+    }
+    fn receive(tap: TapId, into: [virtio.Segment]) -> u64 fails { TapError } {
+        let result = try Tap.receive(tap, into)
+        count.with { mut c =>
+            match result {
+                .Ok(len) => {
+                    c.received += 1
+                    c.received_bytes += len
+                }
+                .Err(.Empty) => {}
+                .Err(_) => { c.receive_fails += 1 }
+            }
+        }
+        result?
+    }
+    fn set_offloads(tap: TapId, offloads: u32) -> () fails { TapError } { Tap.set_offloads(tap, offloads)? }
+    fn tally() -> NetTally { count.with { mut c => c } }
+}
+
+priv fn no_net_work() -> std.sync.Mutex<NetTally> { std.sync.Mutex.new(NetTally {}) }

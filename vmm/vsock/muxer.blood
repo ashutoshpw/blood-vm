@@ -1,0 +1,342 @@
+/// The virtio socket device (virtio 1.2, section 5.10), carried over host
+/// streams the way Firecracker does it:
+///
+/// - A host program connects to the hub, sends `CONNECT <port>\n` and gets
+///   `OK <host port>\n` once a guest program on that port has accepted.
+/// - A guest program that connects to host port N reaches `<path>_N`.
+namespace vmm.vsock
+
+const HOST_CID: u64 = 2
+
+pub const RX: u64 = 0
+pub const TX: u64 = 1
+pub const EVENTS: u64 = 2
+
+const F_IN_ORDER: u64 = 1 << 35
+
+/// Connections and host clients that haven't named a port, together.
+const MAX_CONNECTIONS: u64 = 1023
+/// Resets waiting for the guest to make room. Any more are dropped.
+const MAX_RESETS: u64 = 256
+
+/// Host ports of host-initiated connections come from this range, so a guest
+/// can't connect to it.
+const FIRST_HOST_PORT: u32 = 1 << 30
+const LAST_HOST_PORT: u32 = (1 << 31) - 1
+
+/// `connect 0\n`, and enough for any port. No client needs more.
+const MIN_COMMAND: u64 = 10
+const MAX_COMMAND: u64 = 32
+
+/// Both ports of a connection, which together name it.
+@derive(Copy, Eq, Hash)
+priv struct Ports { host: u32, guest: u32 }
+
+/// A host client that hasn't finished its `CONNECT` line.
+priv struct Client { stream: vmm.StreamId, line: std.bytes.Bytes }
+
+pub struct Vsock {
+    pub guest_cid: u32
+    /// Where guest-initiated connections go, short of `_<port>`.
+    pub path: str
+    pub hub: vmm.StreamHub
+    priv connections: Map<Ports, Connection>
+    /// Which connection owns each stream.
+    priv owners: Map<u32, Ports>
+    /// Oldest first.
+    priv clients: Vec<Client>
+    /// Connections with something for the guest, served in turn.
+    priv news: std.VecDeque<Ports>
+    priv resets: std.VecDeque<Ports>
+    priv next_port: u32 = FIRST_HOST_PORT
+    /// When the first connection may run out of patience.
+    priv next_deadline: u64 = u64.MAX
+    /// The guest was told its connections are gone and hasn't confirmed.
+    priv resetting: bool = false
+}
+
+pub fn Vsock.new(guest_cid: u32, move path: str, hub: vmm.StreamHub) -> Vsock {
+    Vsock {
+        guest_cid
+        path
+        hub
+        connections: Map.new<Ports, Connection>()
+        owners: Map.new<u32, Ports>()
+        clients: []
+        news: std.VecDeque.new<Ports>()
+        resets: std.VecDeque.new<Ports>()
+    }
+}
+
+/// The virtio device for `v`, on interrupt line `line`.
+pub fn Vsock.device(v: Vsock, line: u32) -> vmm.virtio.Device {
+    let config = std.bytes.Bytes.new()
+    config.push_u64_le(v.guest_cid.to_u64())
+    vmm.virtio.Device.new(vmm.virtio.ID_VSOCK, line, F_IN_ORDER, config.into_vec(), [256, 256, 256])
+}
+
+/// Does what a register store asked for. `now` is any clock that never goes back.
+pub fn Vsock.on_store(mut v: Vsock, mut d: vmm.virtio.Device, event: vmm.virtio.Event, now: u64) needs { vmm.Ram, vmm.Irq, vmm.Streams } {
+    match event {
+        .Notify { queue } => {
+            if queue == TX { d.serve(TX) { mut q => try v.send_all(mut q, now) } }
+            if queue == EVENTS {
+                // Refilling this queue is how the driver confirms an event.
+                v.resetting = false
+                let _ = d.enable_notify(EVENTS)
+            }
+            v.deliver(mut d, now)
+        }
+        // Clients may have been waiting since before the guest booted.
+        .Activate => v.accept_all()
+        .Reset => v.clear()
+        _ => {}
+    }
+}
+
+/// Handles everything that happened on the host's side.
+pub fn Vsock.on_host(mut v: Vsock, mut d: vmm.virtio.Device, now: u64) needs { vmm.Ram, vmm.Irq, vmm.Streams } {
+    let events = vmm.Streams.ready(v.hub)
+    if !d.is_active() { return }
+    v.expire(now)
+    for e in events {
+        if e.stream == v.hub.listener {
+            v.accept_all()
+        } else if v.owners.lookup(e.stream.id) is .Some(ports) {
+            v.with(ports) { mut c =>
+                if e.readable { c.readable = true }
+                if e.writable { c.flush() }
+            }
+        } else if e.readable {
+            v.read_command(e.stream)
+        }
+    }
+    v.deliver(mut d, now)
+}
+
+/// Tells the guest that all its connections are gone, for a VM that resumes in
+/// a new process. Nothing else is delivered until the guest confirms. Returns
+/// false if the guest left no room for the message. The guest must be paused.
+pub fn Vsock.announce_reset(mut v: Vsock, mut d: vmm.virtio.Device) -> bool needs { vmm.Ram, vmm.Irq } {
+    let _ = d.enable_notify(EVENTS)
+    d.serve(EVENTS) { mut q => try {
+        if q.pop()? is .Some(chain) {
+            // The event is a 32-bit identifier; a transport reset is zero.
+            v.resetting = (try vmm.virtio.scatter(chain.writable, 0, [0, 0, 0, 0])) is .Ok(4)
+            q.push(chain.head, if v.resetting { 4 } else { 0 })?
+        }
+        false
+    } }
+    if v.resetting && (try d.queues[EVENTS].notify_of_more()) is .Err(_) { d.stop() }
+    v.resetting
+}
+
+/// Takes every packet the guest sent.
+priv fn Vsock.send_all(mut v: Vsock, mut q: vmm.virtio.Queue, now: u64) -> bool needs { vmm.Ram, vmm.Streams } fails { vmm.virtio.Broken } {
+    for _ in 0..q.size {
+        let .Some(chain) = q.pop()? else { return true }
+        v.send(chain.readable, now)
+        q.push(chain.head, 0)?
+    }
+    true
+}
+
+/// Fills the guest's receive buffers with what is waiting for it.
+priv fn Vsock.deliver(mut v: Vsock, mut d: vmm.virtio.Device, now: u64) needs { vmm.Ram, vmm.Irq, vmm.Streams } {
+    if v.has_news() { d.serve(RX) { mut q => try v.receive_all(mut q, now) } }
+}
+
+priv fn Vsock.has_news(v: Vsock) -> bool { !v.resetting && !(v.news.is_empty() && v.resets.is_empty()) }
+
+priv fn Vsock.receive_all(mut v: Vsock, mut q: vmm.virtio.Queue, now: u64) -> bool needs { vmm.Ram, vmm.Streams } fails { vmm.virtio.Broken } {
+    for _ in 0..q.size {
+        if !v.has_news() { return false }
+        let .Some(chain) = q.pop()? else { return true }
+        let room = vmm.virtio.cut(chain.writable, HEADER_SIZE, MAX_DATA)
+        let written: u64 = 0
+        // A buffer without room for data would make a read look like the end.
+        if !room.is_empty() {
+            let .Some(header) = v.next_packet(room, now) else {
+                q.undo_pop()
+                return false
+            }
+            if (try vmm.virtio.scatter(chain.writable, 0, header.encode())) is .Ok(_) { written = HEADER_SIZE + header.len.to_u64() }
+        }
+        q.push(chain.head, written.to_u32())?
+    }
+    true
+}
+
+/// The next packet for the guest. Connections take turns, one packet each.
+priv fn Vsock.next_packet(mut v: Vsock, room: [vmm.virtio.Segment], now: u64) -> Option<Header> needs { vmm.Streams } {
+    let guest = v.guest_cid.to_u64()
+    if v.resets.pop_front() is .Some(p) {
+        return .Some(Header { src_cid: HOST_CID, dst_cid: guest, src_port: p.host, dst_port: p.guest, op: OP_RST })
+    }
+    loop {
+        let .Some(ports) = v.news.pop_front() else { return .None }
+        let packet: Option<Header> = .None
+        v.with(ports) { mut c =>
+            c.queued = false
+            packet = c.next_packet(room, now)
+        }
+        if packet is .Some(header) {
+            if header.op == OP_RST { v.remove(ports) }
+            return .Some(Header { dst_cid: guest, ..header })
+        }
+    }
+}
+
+/// Handles one packet from the guest.
+priv fn Vsock.send(mut v: Vsock, packet: [vmm.virtio.Segment], now: u64) needs { vmm.Ram, vmm.Streams } {
+    let .Some(h) = read_header(packet) else { return }
+    let ports = Ports { host: h.dst_port, guest: h.src_port }
+    if h.kind != TYPE_STREAM { return v.refuse(ports) }
+    if h.dst_cid != HOST_CID { return }
+    if !v.connections.contains(ports) {
+        if h.op == OP_REQUEST { v.connect(ports, h.buf_alloc, now) } else { v.refuse(ports) }
+    } else if h.op == OP_RST {
+        v.remove(ports)
+    } else {
+        v.with(ports) { mut c => c.handle(h, vmm.virtio.cut(packet, HEADER_SIZE, h.len.to_u64()), now) }
+    }
+}
+
+/// Connects a guest program to the host socket for its port.
+priv fn Vsock.connect(mut v: Vsock, ports: Ports, guest_buffer: u32, now: u64) needs { vmm.Streams } {
+    if ports.host >= FIRST_HOST_PORT && ports.host <= LAST_HOST_PORT { return v.refuse(ports) }
+    let .Some(stream) = vmm.Streams.connect(v.hub, "${v.path}_${ports.host}") else { return v.refuse(ports) }
+    v.expire(now)
+    if !v.make_room() {
+        vmm.Streams.close(stream)
+        return v.refuse(ports)
+    }
+    v.add(ports, stream, .Accepted, guest_buffer)
+}
+
+priv fn Vsock.accept_all(mut v: Vsock) needs { vmm.Streams } {
+    while vmm.Streams.accept(v.hub) is .Some(stream) {
+        if v.make_room() { v.clients.push(Client { stream, line: std.bytes.Bytes.new() }) } else { vmm.Streams.close(stream) }
+    }
+}
+
+/// Reads on in a client's `CONNECT` line, and connects it once the line is
+/// complete. What follows the line belongs to the guest, so the end is read
+/// byte by byte.
+priv fn Vsock.read_command(mut v: Vsock, stream: vmm.StreamId) needs { vmm.Streams } {
+    let .Some(i) = v.clients.find_index { c => c.stream == stream } else { return }
+    let port: Option<u32> = .None
+    let buffer: [u8; 10] = [0; 10]
+    loop {
+        let have = v.clients[i].line.len()
+        if have == MAX_COMMAND || have >= MIN_COMMAND && v.clients[i].line.view_of()[have - 1] == '\n' {
+            port = parse_command(v.clients[i].line.view_of())
+            break
+        }
+        let want = if have < MIN_COMMAND { MIN_COMMAND - have } else { 1 }
+        match try vmm.Streams.receive(stream, mut buffer[0..want]) {
+            .Ok(n) if n > 0 => v.clients[i].line.push_bytes(buffer[0..n])
+            .Err(.Blocked) => return
+            _ => break
+        }
+    }
+    let _ = try v.clients.remove(i)
+    let .Some(guest) = port else { return vmm.Streams.close(stream) }
+    let ports = Ports { host: v.next_port, guest }
+    while v.connections.contains(ports) { ports.host = port_after(ports.host) }
+    v.next_port = port_after(ports.host)
+    v.add(ports, stream, .Requested, 0)
+}
+
+priv fn port_after(port: u32) -> u32 { if port == LAST_HOST_PORT { FIRST_HOST_PORT } else { port + 1 } }
+
+/// The port in `CONNECT <port>`, in any case and with any spacing.
+priv fn parse_command(line: [u8]) -> Option<u32> {
+    let text = match try std.bytes.to_str(line) { .Ok(t) => t, .Err(_) => return .None }
+    let words = [w.clone() for w in text.trim().replace("\n", " ").replace("\t", " ").split(" ") if !w.is_empty()]
+    if words.len() < 2 || words[0].lower() != "connect" { return .None }
+    let port: Option<u64> = try std.num.parse_u64(words[1])
+    match port {
+        .Some(n) if n <= u32.MAX.to_u64() => .Some(n.to_u32())
+        _ => .None
+    }
+}
+
+priv fn Vsock.add(mut v: Vsock, ports: Ports, stream: vmm.StreamId, state: State, guest_buffer: u32) {
+    v.owners.insert(stream.id, ports)
+    v.connections.insert(ports, Connection {
+        hub: v.hub
+        stream
+        host_port: ports.host
+        guest_port: ports.guest
+        state
+        guest_buffer
+        backlog: std.bytes.Bytes.new()
+        // Reading the command used up the news that there was something to read.
+        readable: state is .Requested
+        queued: true
+    })
+    v.news.push_back(ports)
+}
+
+/// Lets `change` work on a connection, then files the connection under what it
+/// has become.
+priv fn Vsock.with(mut v: Vsock, ports: Ports, change: |mut Connection| -> ()) {
+    let announce = false
+    let deadline: u64 = 0
+    let _ = v.connections.modify(ports) { mut c =>
+        change(mut c)
+        announce = c.has_news() && !c.queued
+        if announce { c.queued = true }
+        deadline = c.deadline
+    }
+    if announce { v.news.push_back(ports) }
+    if deadline != 0 { v.next_deadline = std.num.min(v.next_deadline, deadline) }
+}
+
+priv fn Vsock.remove(mut v: Vsock, ports: Ports) needs { vmm.Streams } {
+    let .Some(c) = v.connections.remove(ports) else { return }
+    let _ = v.owners.remove(c.stream.id)
+    vmm.Streams.close(c.stream)
+    // A stale entry would let a guest that opens and resets connections grow the queue.
+    if c.queued {
+        for _ in 0..v.news.len() {
+            if v.news.pop_front() is .Some(p) && p != ports { v.news.push_back(p) }
+        }
+    }
+}
+
+/// Queues a reset for a connection that doesn't exist.
+priv fn Vsock.refuse(mut v: Vsock, ports: Ports) {
+    if v.resets.len() < MAX_RESETS { v.resets.push_back(ports) }
+}
+
+/// Makes sure one more stream may be kept, at the cost of the client that has
+/// dithered longest. Returns false if every place holds a connection.
+priv fn Vsock.make_room(mut v: Vsock) -> bool needs { vmm.Streams } {
+    if v.connections.len() + v.clients.len() < MAX_CONNECTIONS { return true }
+    match try v.clients.remove(0) {
+        .Ok(oldest) => { vmm.Streams.close(oldest.stream); true }
+        .Err(_) => false
+    }
+}
+
+/// Gives up on connections whose guest side took too long. This runs when
+/// something else happens: a connection nobody touches costs nothing.
+priv fn Vsock.expire(mut v: Vsock, now: u64) {
+    if now < v.next_deadline { return }
+    v.next_deadline = u64.MAX
+    for ports in v.connections.keys() {
+        v.with(ports) { mut c => if c.deadline != 0 && now >= c.deadline {
+            c.deadline = 0
+            c.kill()
+        } }
+    }
+}
+
+/// Drops everything, as a device reset demands.
+priv fn Vsock.clear(mut v: Vsock) needs { vmm.Streams } {
+    for c in v.connections.values_view() { vmm.Streams.close(c.stream) }
+    for c in v.clients { vmm.Streams.close(c.stream) }
+    v = Vsock.new(v.guest_cid, v.path.clone(), v.hub)
+}

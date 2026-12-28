@@ -1,0 +1,219 @@
+/// System call filters in Firecracker's JSON format, compiled to the classic
+/// BPF programs the Linux kernel runs. `host.seccomp` installs them.
+namespace vmm.seccomp
+
+@derive(Copy, Eq, Show)
+pub enum Arch { X86_64, Aarch64 }
+
+/// What happens to a system call. The kernel reports `Errno` and `Trace` values
+/// to the caller and the tracer.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Allow
+    Errno(u16)
+    KillThread
+    KillProcess
+    Log
+    Trace(u16)
+    Trap
+}
+
+/// How an argument is compared. `MaskedEq` compares only the bits of its mask.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Eq
+    Ge
+    Gt
+    Le
+    Lt
+    MaskedEq(u64)
+    Ne
+}
+
+/// How much of an argument is compared: its low 4 bytes or all 8. The kernel
+/// passes on whatever libc left in the upper half of a 32-bit argument.
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum Width { Dword, Qword }
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Condition {
+    pub index: u8
+    @std.Json(rename: "type") pub width: Width
+    pub op: Op
+    pub val: u64
+}
+
+/// Matches a call by name if every condition holds.
+@derive(std.Json, Show)
+pub struct Rule {
+    pub syscall: str
+    pub args: Option<Vec<Condition>> = .None
+}
+
+/// One thread category's filter: `filter_action` if any rule matches.
+@derive(std.Json, Show)
+pub struct Filter {
+    pub default_action: Action
+    pub filter_action: Action
+    pub filter: Vec<Rule>
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    UnknownSyscall { name: str }
+    /// libseccomp, and so Firecracker, takes one condition per argument.
+    BadCondition { syscall: str, index: u8, why: str }
+    TooLong { instructions: u64 }
+}
+
+/// The longest program the kernel takes.
+pub const MAX_INSTRUCTIONS: u64 = 4096
+
+// Instruction codes from `linux/bpf_common.h`.
+const LOAD: u64 = 0x20
+const AND: u64 = 0x54
+const JUMP: u64 = 0x05
+const JUMP_EQ: u64 = 0x15
+const JUMP_GT: u64 = 0x25
+const JUMP_GE: u64 = 0x35
+const RETURN: u64 = 0x06
+
+// Offsets in `struct seccomp_data`; both architectures are little-endian.
+const AT_NUMBER: u64 = 0
+const AT_ARCH: u64 = 4
+const AT_ARGS: u64 = 16
+
+const KILL_PROCESS: u64 = 0x8000_0000
+/// x86-64 calls with this bit use the x32 ABI, whose numbers mean other calls.
+const X32_BIT: u64 = 0x4000_0000
+
+/// Compiles `f`, a `struct sock_filter` per word. Rules are tried in the order
+/// their calls first appear, so the busiest calls belong at the top.
+pub fn compile(f: Filter, arch: Arch) -> Vec<u64> fails { Error } {
+    let code: Vec<u64> = [
+        load(AT_ARCH),
+        jump(JUMP_EQ, if arch == .X86_64 { 0xc000_003e } else { 0xc000_00b7 }, 1, 0),
+        give(KILL_PROCESS),
+        load(AT_NUMBER)
+    ]
+    if arch == .X86_64 { code.append_copy([jump(JUMP_GE, X32_BIT, 0, 1), give(KILL_PROCESS)]) }
+
+    let done: Vec<bool> = [false for _ in f.filter]
+    for i in 0..f.filter.len() {
+        if done[i] { continue }
+        let name: view str = f.filter[i].syscall
+        let .Some(number) = number(name, arch) else { fail Error.UnknownSyscall { name: name.to_owned() } }
+        // One block holds every rule for this call, and ends in a verdict.
+        let block: Vec<u64> = []
+        for j in i..f.filter.len() {
+            if f.filter[j].syscall != name { continue }
+            done[j] = true
+            add_rule(mut block, f.filter[j], f.filter_action)?
+        }
+        block.push(give(f.default_action.verdict()))
+        // A conditional jump reaches at most 255 instructions.
+        if block.len() <= 255 {
+            code.push(jump(JUMP_EQ, number.to_u64(), 0, block.len()))
+        } else {
+            code.append_copy([jump(JUMP_EQ, number.to_u64(), 1, 0), jump(JUMP, block.len(), 0, 0)])
+        }
+        code.append_copy(block)
+        if code.len() >= MAX_INSTRUCTIONS { fail Error.TooLong { instructions: code.len() + 1 } }
+    }
+    code.push(give(f.default_action.verdict()))
+    code
+}
+
+/// Appends the test for one rule: `action` if it matches, else on to what follows.
+priv fn add_rule(mut code: Vec<u64>, r: Rule, action: Action) fails { Error } {
+    let tests: Vec<Vec<u64>> = []
+    // Instructions between the end of the current test and the next rule.
+    let after: u64 = 1
+    let conditions = r.args ?? []
+    let seen: u64 = 0
+    for c in conditions {
+        c.check(r.syscall)?
+        if seen >> c.index & 1 != 0 { fail Error.BadCondition { syscall: r.syscall.clone(), index: c.index, why: "it has two conditions" } }
+        seen |= 1u64 << c.index
+    }
+    for i in 0..conditions.len() {
+        let steps = conditions[conditions.len() - 1 - i].steps(after)
+        after += steps.len()
+        tests.push(move steps)
+    }
+    tests.reverse()
+    for steps in tests { code.append_copy(steps) }
+    code.push(give(action.verdict()))
+}
+
+/// Refuses what Firecracker's seccompiler refuses.
+priv fn Condition.check(c: Condition, syscall: str) fails { Error } {
+    let mask: u64 = if c.op is .MaskedEq(m) { m } else { 0 }
+    let why = if c.index > 5 {
+        "a system call has six arguments"
+    } else if c.width == .Qword {
+        return
+    } else if !(c.op is .Eq | .MaskedEq(_)) {
+        "`dword` only supports `eq` and `masked_eq`"
+    } else if c.val >> 32 != 0 || mask >> 32 != 0 {
+        "a `dword` value or mask must fit in 32 bits"
+    } else {
+        return
+    }
+    fail Error.BadCondition { syscall: syscall.clone(), index: c.index, why }
+}
+
+/// The instructions that fall through if `c` holds and otherwise skip themselves
+/// and the `after` instructions behind them.
+priv fn Condition.steps(c: Condition, after: u64) -> Vec<u64> {
+    let low = AT_ARGS + c.index.to_u64() * 8
+    let high = low + 4
+    let v_low = c.val & 0xffff_ffff
+    let v_high = c.val >> 32
+    match c.op {
+        .Eq if c.width == .Dword => [load(low), jump(JUMP_EQ, v_low, 0, after)]
+        .MaskedEq(m) if c.width == .Dword => [load(low), mask(m), jump(JUMP_EQ, v_low & m, 0, after)]
+        .MaskedEq(m) => [
+            load(high), mask(m >> 32), jump(JUMP_EQ, v_high & (m >> 32), 0, after + 3),
+            load(low), mask(m & 0xffff_ffff), jump(JUMP_EQ, v_low & m, 0, after)
+        ]
+        .Eq => [load(high), jump(JUMP_EQ, v_high, 0, after + 2), load(low), jump(JUMP_EQ, v_low, 0, after)]
+        .Ne => [load(high), jump(JUMP_EQ, v_high, 0, 2), load(low), jump(JUMP_EQ, v_low, after, 0)]
+        .Ge => above(low, v_high, v_low, JUMP_GE, after)
+        .Gt => above(low, v_high, v_low, JUMP_GT, after)
+        .Lt => below(low, v_high, v_low, JUMP_GE, after)
+        .Le => below(low, v_high, v_low, JUMP_GT, after)
+    }
+}
+
+/// Holds if the argument's upper half is above `v_high`, or equal to it with
+/// the lower half passing `code` against `v_low`.
+priv fn above(low: u64, v_high: u64, v_low: u64, code: u64, after: u64) -> Vec<u64> {
+    [load(low + 4), jump(JUMP_GT, v_high, 3, 0), jump(JUMP_EQ, v_high, 0, after + 2), load(low), jump(code, v_low, 0, after)]
+}
+
+/// Holds exactly when `above` doesn't.
+priv fn below(low: u64, v_high: u64, v_low: u64, code: u64, after: u64) -> Vec<u64> {
+    [load(low + 4), jump(JUMP_GT, v_high, after + 3, 0), jump(JUMP_EQ, v_high, 0, 2), load(low), jump(code, v_low, after, 0)]
+}
+
+/// The kernel's `SECCOMP_RET_*` value.
+pub fn Action.verdict(a: Action) -> u64 {
+    match a {
+        .Allow => 0x7fff_0000
+        .Errno(code) => 0x0005_0000 | code.to_u64()
+        .KillThread => 0
+        .KillProcess => KILL_PROCESS
+        .Log => 0x7ffc_0000
+        .Trace(tag) => 0x7ff0_0000 | tag.to_u64()
+        .Trap => 0x0003_0000
+    }
+}
+
+priv fn load(at: u64) -> u64 { LOAD | at << 32 }
+priv fn mask(bits: u64) -> u64 { AND | bits << 32 }
+priv fn give(verdict: u64) -> u64 { RETURN | verdict << 32 }
+
+/// Compares the loaded word with `value` and skips `yes` or `no` instructions.
+priv fn jump(code: u64, value: u64, yes: u64, no: u64) -> u64 { code | yes << 16 | no << 24 | value << 32 }

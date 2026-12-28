@@ -1,0 +1,108 @@
+/// Reads request bodies and explains what is wrong with them in the words
+/// Firecracker's users know.
+namespace vmm.api
+
+/// A request that can't be carried out, and why.
+@derive(Eq, Show)
+pub struct Refused { pub why: str, pub status: u16 = 400 }
+
+pub fn decode<T: std.Json>(body: [u8]) -> T fails { Refused } {
+    try { std.json.decode_bytes<T>(body)? } catch {
+        std.json.Bad { at, field, expected, found } => fail Refused {
+            why: "An error occurred when deserializing the json body of a request: ${explain(std.json.Bad { at, field, expected, found }, body)}."
+        }
+    }
+}
+
+/// What a missing field sounds like where decoding can't tell by itself.
+pub fn missing(field: str, body: [u8]) -> Refused {
+    Refused { why: "An error occurred when deserializing the json body of a request: missing field `$field` at ${place(body, body.len())}." }
+}
+
+/// `bad` as serde would put it.
+pub fn explain(bad: std.json.Bad, body: [u8]) -> str {
+    let field = bad.field ?? ""
+    let start = std.num.min(bad.at, body.len())
+    while start < body.len() && std.bytes.of_str(" \t\r\n").contains(body[start]) { start += 1 }
+    let end = token_end(body, start)
+    let token = std.text.from_utf8_lossy(body[start..end])
+    let numeric = bad.expected.starts_with("u")
+    let wanted = match bad.expected { "bool" => "a boolean", "str" => "a string", other => other }
+    let what = match bad.found {
+        .Missing => "missing field `$field`"
+        .End => return "EOF while parsing a value at ${place(body, body.len())}"
+        _ if bad.expected == "a unique field" => "duplicate field `$field`"
+        _ if bad.expected == "a known field" => "unknown field `$field`"
+        _ if bad.expected == "a JSON value" => return match broken_word(body, start) {
+            .Some(at) => "expected ident at ${place(body, at + 1)}"
+            .None => "expected value at ${place(body, start + 1)}"
+        }
+        _ if bad.expected == "the end of the input" => return "trailing characters at ${place(body, start + 1)}"
+        .Number if numeric && !token.contains(".") => "invalid value: integer `$token`, expected ${bad.expected}"
+        .Number => "invalid type: ${if token.contains(".") { "floating point" } else { "integer" }} `$token`, expected $wanted"
+        .Str if numeric || bad.expected == "bool" => "invalid type: string $token, expected $wanted"
+        .Str => "unknown variant `${token.trim_matches("\"")}`"
+        .True | .False => "invalid type: boolean `$token`, expected $wanted"
+        .Null => "invalid type: null, expected $wanted"
+        .Open => return "invalid type: map, expected $wanted at ${place(body, start + 1)}"
+        .OpenList => return "invalid type: sequence, expected $wanted at ${place(body, start + 1)}"
+        _ => return "expected ${bad.expected} at ${place(body, start + 1)}"
+    }
+    "$what at ${place(body, end)}"
+}
+
+/// Where the word at `at` stops being the `null`, `true` or `false` it starts as.
+priv fn broken_word(body: [u8], at: u64) -> Option<u64> {
+    for word in ["null", "true", "false"] {
+        let letters = std.bytes.of_str(word)
+        if at >= body.len() || body[at] != letters[0] { continue }
+        let i: u64 = 1
+        while i < letters.len() && at + i < body.len() && body[at + i] == letters[i] { i += 1 }
+        return .Some(at + i)
+    }
+    .None
+}
+
+/// Line and column of the byte before `at`, counted from 1.
+priv fn place(body: [u8], at: u64) -> str {
+    let line: u64 = 1
+    let column: u64 = 0
+    for i in 0..std.num.min(at, body.len()) {
+        if body[i] == '\n' {
+            line += 1
+            column = 0
+        } else {
+            column += 1
+        }
+    }
+    "line $line column $column"
+}
+
+/// Where the token at `at` ends. An object ends at its closing brace.
+priv fn token_end(body: [u8], at: u64) -> u64 {
+    let depth: u64 = 0
+    let quoted = false
+    let i = at
+    while i < body.len() {
+        let c = body[i]
+        i += 1
+        if quoted {
+            if c == '\\' { i += 1 } else if c == '"' {
+                quoted = false
+                if depth == 0 { return i }
+            }
+            continue
+        }
+        match c {
+            '"' => { quoted = true }
+            '{' | '[' => { depth += 1 }
+            '}' | ']' => {
+                if depth <= 1 { return if depth == 0 { i - 1 } else { i } }
+                depth -= 1
+            }
+            ',' | ' ' | ':' | '\n' | '\r' | '\t' if depth == 0 => return i - 1
+            _ => {}
+        }
+    }
+    body.len()
+}

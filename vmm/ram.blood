@@ -1,0 +1,23 @@
+/// Guest memory as device models see it: guest physical addresses only.
+///
+/// The guest can change any byte at any time and can hand a device any address.
+/// So every access is bounds-checked, and data is copied out before it is
+/// examined. A device must never read the same guest field twice and assume
+/// the two reads agree.
+namespace vmm
+
+/// The guest named memory it doesn't have.
+@derive(Copy, Eq, Show)
+pub struct BadAddress { pub at: u64, pub len: u64 }
+
+pub shareable service Ram {
+    fn load16(at: u64) -> u16 fails { BadAddress }
+    fn load32(at: u64) -> u32 fails { BadAddress }
+    fn load64(at: u64) -> u64 fails { BadAddress }
+    fn store16(at: u64, value: u16) -> () fails { BadAddress }
+    fn store32(at: u64, value: u32) -> () fails { BadAddress }
+    /// Copies guest memory at `at` into all of `out`.
+    fn read(at: u64, mut out: [u8]) -> () fails { BadAddress }
+    /// Copies `data` to guest memory at `at`.
+    fn write(at: u64, data: [u8]) -> () fails { BadAddress }
+}

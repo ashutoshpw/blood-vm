@@ -1,0 +1,24 @@
+/// What the network device asks of the host.
+namespace vmm
+
+/// A host network interface, by the backend's own handle.
+@derive(Copy, Eq, Show)
+pub struct TapId { pub id: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum TapError {
+    /// No frame is waiting.
+    Empty
+    Failed
+    Address { bad: BadAddress }
+}
+
+/// Moves whole Ethernet frames, each behind a virtio-net header.
+pub shareable service Tap {
+    /// Sends one frame.
+    fn send(tap: TapId, frame: [virtio.Segment]) -> () fails { TapError }
+    /// Receives one frame into the start of `into` and returns its length.
+    fn receive(tap: TapId, into: [virtio.Segment]) -> u64 fails { TapError }
+    /// Says which unfinished frames, as `net.OFFLOAD_*`, the guest takes.
+    fn set_offloads(tap: TapId, offloads: u32) -> () fails { TapError }
+}

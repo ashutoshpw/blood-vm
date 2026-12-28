@@ -1,0 +1,72 @@
+/// Virtio socket packets (virtio 1.2, section 5.10.6).
+namespace vmm.vsock
+
+const HEADER_SIZE: u64 = 44
+/// The most data one packet may carry.
+const MAX_DATA: u64 = 64 << 10
+
+const TYPE_STREAM: u16 = 1
+
+const OP_REQUEST: u16 = 1
+const OP_RESPONSE: u16 = 2
+const OP_RST: u16 = 3
+const OP_SHUTDOWN: u16 = 4
+const OP_RW: u16 = 5
+const OP_CREDIT_UPDATE: u16 = 6
+const OP_CREDIT_REQUEST: u16 = 7
+
+/// Shutdown flags: the sender won't receive, or won't send, any more.
+const DONE_RECEIVING: u32 = 1
+const DONE_SENDING: u32 = 2
+
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub src_cid: u64
+    pub dst_cid: u64
+    pub src_port: u32
+    pub dst_port: u32
+    pub len: u32 = 0
+    pub kind: u16 = TYPE_STREAM
+    pub op: u16
+    pub flags: u32 = 0
+    /// How much the sender can buffer for this connection, and how much it has
+    /// passed on so far. Together they tell the receiver how much it may send.
+    pub buf_alloc: u32 = 0
+    pub fwd_cnt: u32 = 0
+}
+
+/// The header of a packet the guest sends, or `.None` if the packet is cut
+/// short or claims data it doesn't hold.
+priv fn read_header(packet: [vmm.virtio.Segment]) -> Option<Header> needs { vmm.Ram } {
+    let bytes = match try vmm.virtio.gather(packet, HEADER_SIZE) { .Ok(b) => b, .Err(_) => return .None }
+    if bytes.len() != HEADER_SIZE { return .None }
+    let len = std.bytes.load_u32_le(bytes, 24)
+    if len.to_u64() > std.num.min(MAX_DATA, vmm.virtio.total(packet) - HEADER_SIZE) { return .None }
+    .Some(Header {
+        src_cid: std.bytes.load_u64_le(bytes, 0)
+        dst_cid: std.bytes.load_u64_le(bytes, 8)
+        src_port: std.bytes.load_u32_le(bytes, 16)
+        dst_port: std.bytes.load_u32_le(bytes, 20)
+        len
+        kind: std.bytes.load_u16_le(bytes, 28)
+        op: std.bytes.load_u16_le(bytes, 30)
+        flags: std.bytes.load_u32_le(bytes, 32)
+        buf_alloc: std.bytes.load_u32_le(bytes, 36)
+        fwd_cnt: std.bytes.load_u32_le(bytes, 40)
+    })
+}
+
+pub fn Header.encode(h: Header) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEADER_SIZE)
+    out.push_u64_le(h.src_cid)
+    out.push_u64_le(h.dst_cid)
+    out.push_u32_le(h.src_port)
+    out.push_u32_le(h.dst_port)
+    out.push_u32_le(h.len)
+    out.push_u16_le(h.kind)
+    out.push_u16_le(h.op)
+    out.push_u32_le(h.flags)
+    out.push_u32_le(h.buf_alloc)
+    out.push_u32_le(h.fwd_cnt)
+    out.into_vec()
+}

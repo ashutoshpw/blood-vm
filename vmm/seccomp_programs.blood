@@ -1,0 +1,33 @@
+/// Which filter each kind of thread gets.
+namespace vmm.seccomp
+
+/// Compiled filters. An empty program means no filtering.
+pub struct Programs { pub vmm: Vec<u64>, pub vcpu: Vec<u64> }
+
+@derive(Eq, Show)
+pub enum ProgramsError { Unknown { category: str }, Missing { category: str }, TooLong { category: str } }
+
+/// The categories Firecracker takes. BloodVM has no `api` or `blk_worker`
+/// thread; their filters are accepted and unused.
+priv const CATEGORIES: [str; 4] = ["vmm", "api", "vcpu", "blk_worker"]
+priv const OPTIONAL: str = "blk_worker"
+
+/// Reads what the `seccompiler` command wrote: compiled programs by category, in any case.
+pub fn read_programs(text: str) -> Programs fails { std.json.Bad, ProgramsError } {
+    let all = Map.new<str, Vec<u64>>()
+    for (name, code) in move std.json.decode<Map<str, Vec<u64>>>(text)?.into_entries() {
+        let category = name.ascii_lower_str()
+        if !CATEGORIES[..].any({ c => c == category }) { fail ProgramsError.Unknown { category } }
+        if code.len() > MAX_INSTRUCTIONS { fail ProgramsError.TooLong { category } }
+        all.insert(category, code)
+    }
+    for category in CATEGORIES {
+        if category != OPTIONAL && !all.contains(category) { fail ProgramsError.Missing { category: category.clone() } }
+    }
+    Programs { vmm: all.get("vmm") ?? [], vcpu: all.get("vcpu") ?? [] }
+}
+
+/// The built-in filters, compiled.
+pub fn default_programs(arch: Arch) -> Programs fails { Error } {
+    Programs { vmm: compile(vmm_filter(arch), arch)?, vcpu: compile(vcpu_filter(arch), arch)? }
+}

@@ -1,0 +1,153 @@
+/// A writer for the little ACPI Machine Language that describes a microVM
+/// (ACPI 6.5, chapters 6 and 20).
+namespace vmm.x86
+
+pub struct Aml { priv out: std.bytes.Bytes }
+
+pub fn Aml.new() -> Aml { Aml { out: std.bytes.Bytes.new() } }
+pub fn Aml.finish(move a: Aml) -> Vec<u8> { a.out.into_vec() }
+
+/// `path` is one or two four-letter names, such as `_SB_.COM1`.
+pub fn Aml.device(mut a: Aml, path: str, body: (mut Aml) -> ()) {
+    a.sized([0x5b, 0x82]) { mut a =>
+        a.path(path)
+        body(mut a)
+    }
+}
+
+pub fn Aml.method(mut a: Aml, name: str, args: u8, serialized: bool, body: (mut Aml) -> ()) {
+    a.sized([0x14]) { mut a =>
+        a.path(name)
+        a.out.push_byte(args | (if serialized { 8 } else { 0 }))
+        body(mut a)
+    }
+}
+
+/// `Name (name, ...)`: whatever is written next becomes the value.
+pub fn Aml.name(mut a: Aml, name: str) {
+    a.out.push_byte(0x08)
+    a.path(name)
+}
+
+pub fn Aml.text(mut a: Aml, value: str) {
+    a.out.push_byte(0x0d)
+    a.out.push_str(value)
+    a.out.push_byte(0)
+}
+
+pub fn Aml.byte(mut a: Aml, value: u8) { a.out.push_bytes([0x0a, value]) }
+
+pub fn Aml.dword(mut a: Aml, value: u32) {
+    a.out.push_byte(0x0c)
+    a.out.push_u32_le(value)
+}
+
+pub fn Aml.one(mut a: Aml) { a.out.push_byte(1) }
+
+/// A compressed EISA ID such as `PNP0501`: three letters, four hex digits.
+pub fn Aml.eisa_id(mut a: Aml, id: str) {
+    let c = std.bytes.of_str(id)
+    let value: u32 = 0
+    for i in 0..3 { value = value << 5 | (c[i] - 0x40).to_u32() }
+    for i in 3..7 { value = value << 4 | (if c[i] <= '9' { c[i] - '0' } else { c[i] - 'A' + 10 }).to_u32() }
+    a.out.push_byte(0x0c)
+    a.out.push_u32_be(value)
+}
+
+pub fn Aml.dword_pair(mut a: Aml, first: u32, second: u32) {
+    a.sized([0x12]) { mut a =>
+        a.out.push_byte(2)
+        a.dword(first)
+        a.dword(second)
+    }
+}
+
+pub fn Aml.return_byte(mut a: Aml, value: u8) {
+    a.out.push_byte(0xa4)
+    a.byte(value)
+}
+
+/// `If (Arg0 == line) { Notify (device, 0x80) }`
+pub fn Aml.notify_on(mut a: Aml, line: u32, device: str) {
+    a.sized([0xa0]) { mut a =>
+        a.out.push_bytes([0x93, 0x68])
+        a.byte(line.to_u8())
+        a.out.push_byte(0x86)
+        a.path(device)
+        a.byte(0x80)
+    }
+}
+
+/// `Name (_CRS, ResourceTemplate () { ... })`: `body` writes the descriptors.
+pub fn Aml.resources(mut a: Aml, body: (mut Aml) -> ()) {
+    a.name("_CRS")
+    let list = Aml.new()
+    body(mut list)
+    // The end tag; a zero checksum counts as valid.
+    list.out.push_bytes([0x79, 0])
+    a.sized([0x11]) { mut a =>
+        let len = list.out.len()
+        if len < 0x100 { a.byte(len.to_u8()) } else { a.dword(len.to_u32()) }
+        a.out.push_bytes(list.out.view_of())
+    }
+}
+
+/// An edge-triggered, active-high interrupt the device alone consumes.
+pub fn Aml.interrupt(mut a: Aml, line: u32) {
+    a.out.push_bytes([0x89, 6, 0, 3, 1])
+    a.out.push_u32_le(line)
+}
+
+pub fn Aml.ports(mut a: Aml, at: u16, len: u8) {
+    a.out.push_bytes([0x47, 1])
+    a.out.push_u16_le(at)
+    a.out.push_u16_le(at)
+    a.out.push_bytes([1, len])
+}
+
+/// Registers in the 32-bit address space.
+pub fn Aml.registers(mut a: Aml, at: u32, len: u32) {
+    a.out.push_bytes([0x86, 9, 0, 1])
+    a.out.push_u32_le(at)
+    a.out.push_u32_le(len)
+}
+
+/// Cacheable, read-only memory.
+pub fn Aml.memory(mut a: Aml, at: u64, len: u64) {
+    a.out.push_bytes([0x8a, 43, 0, 0, 0x0c, 0x02])
+    for field in [0u64, at, at + len - 1, 0, len] { a.out.push_u64_le(field) }
+}
+
+priv fn Aml.path(mut a: Aml, path: str) {
+    let text = std.bytes.of_str(path)
+    let rooted = text[0] == '\\'
+    if rooted { a.out.push_byte('\\') }
+    let names = text[(if rooted { 1 } else { 0 })..]
+    // Two names need a prefix and lose their dot.
+    if names.len() > 4 { a.out.push_byte(0x2e) }
+    a.out.push_bytes(names[0..4])
+    if names.len() > 4 { a.out.push_bytes(names[5..9]) }
+}
+
+/// An object that starts with `op` and its own length.
+priv fn Aml.sized(mut a: Aml, op: [u8], body: (mut Aml) -> ()) {
+    let inner = Aml.new()
+    body(mut inner)
+    a.out.push_bytes(op)
+    push_length(mut a.out, inner.out.len())
+    a.out.push_bytes(inner.out.view_of())
+}
+
+/// The length of a package with `len` bytes of content. It counts itself.
+priv fn push_length(mut out: std.bytes.Bytes, len: u64) {
+    if len + 1 < 1 << 6 {
+        out.push_byte((len + 1).to_u8())
+        return
+    }
+    let extra: u64 = if len + 2 < 1 << 12 { 1 } else if len + 3 < 1 << 20 { 2 } else { 3 }
+    let total = len + 1 + extra
+    assert total < 1 << 28
+    // Two bits count the extra bytes; the length's low four bits come first.
+    out.push_byte((extra << 6 | total & 0xf).to_u8())
+    for i in 0..extra { out.push_byte((total >> (4 + 8 * i) & 0xff).to_u8()) }
+}

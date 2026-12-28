@@ -1,0 +1,115 @@
+/// An i8042 keyboard controller that does just enough for a guest to find it,
+/// receive Ctrl+Alt+Del and reset the machine.
+namespace vmm.x86
+
+const STATUS_PORT: u64 = 4
+
+const CMD_READ_CONTROL: u8 = 0x20
+const CMD_WRITE_CONTROL: u8 = 0x60
+const CMD_READ_OUTPUT: u8 = 0xd0
+const CMD_WRITE_OUTPUT: u8 = 0xd1
+const CMD_RESET: u8 = 0xfe
+
+const ST_DATA: u8 = 0x01
+const ST_ENABLED: u8 = 0x10
+/// The controller waits for a command's operand on the data port.
+const ST_OPERAND: u8 = 0x08
+
+const CTRL_INTERRUPT: u8 = 0x01
+/// Interrupts on, self-test passed.
+const CTRL_DEFAULT: u8 = 0x05
+
+const ACK: u8 = 0xfa
+const BUFFER_SIZE: u64 = 16
+/// Scan codes of Ctrl, Alt and Del. The last is two bytes.
+const CTRL_ALT_DEL: [u8; 4] = [0x14, 0x11, 0xe0, 0x71]
+
+pub struct Keyboard {
+    priv control: u8 = CTRL_DEFAULT
+    priv output: u8 = 0
+    /// The command whose operand comes next.
+    priv command: Option<u8> = .None
+    /// Never more than `BUFFER_SIZE` bytes.
+    priv data: std.VecDeque<u8> = std.VecDeque.new()
+}
+
+pub fn Keyboard.new() -> Keyboard { Keyboard {} }
+
+/// Whether a store of `value` to port `port` pulls the processor's reset line.
+pub fn resets(port: u64, size: u8, value: u64) -> bool {
+    port == KEYBOARD + STATUS_PORT && size == 1 && value == CMD_RESET.to_u64()
+}
+
+/// Answers a load of `size` bytes from port `at`, counted from the data port.
+pub fn Keyboard.read(mut k: Keyboard, at: u64, size: u8) -> u8 needs { vmm.Irq } {
+    if size != 1 { return 0 }
+    match at {
+        STATUS_PORT => ST_ENABLED | (if k.data.is_empty() { 0 } else { ST_DATA }) | (if k.command is .Some(_) { ST_OPERAND } else { 0 })
+        0 => {
+            let byte = k.data.pop_front() ?? 0
+            if !k.data.is_empty() { k.interrupt() }
+            byte
+        }
+        _ => 0
+    }
+}
+
+pub fn Keyboard.write(mut k: Keyboard, at: u64, size: u8, value: u8) needs { vmm.Irq } {
+    if size != 1 { return }
+    match at {
+        STATUS_PORT => match value {
+            CMD_READ_CONTROL => k.answer(k.control)
+            CMD_READ_OUTPUT => k.answer(k.output)
+            CMD_WRITE_CONTROL => {
+                k.data.clear()
+                k.command = .Some(value)
+            }
+            CMD_WRITE_OUTPUT => { k.command = .Some(value) }
+            _ => {}
+        }
+        0 => match k.command.take() {
+            .Some(CMD_WRITE_CONTROL) => { k.control = value }
+            .Some(_) => { k.output = value }
+            // A command for the keyboard itself, which agrees to anything.
+            .None => {
+                k.answer(ACK)
+                k.interrupt()
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Presses Ctrl+Alt+Del. Returns false if the guest hasn't read enough of what
+/// was typed before.
+pub fn Keyboard.ctrl_alt_del(mut k: Keyboard) -> bool needs { vmm.Irq } {
+    if BUFFER_SIZE - k.data.len() < CTRL_ALT_DEL.len() { return false }
+    for code in CTRL_ALT_DEL { k.data.push_back(code) }
+    k.interrupt()
+    true
+}
+
+/// The controller in a snapshot: its registers, then what was typed.
+pub fn Keyboard.save(k: Keyboard) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    for b in [k.control, k.output, if k.command is .Some(_) { 1 } else { 0 }, k.command ?? 0] { w.push_u8(b) }
+    for i in 0..k.data.len() { if k.data.get(i) is .Some(b) { w.push_u8(b) } }
+    w.into_vec()
+}
+
+pub fn Keyboard.restore(saved: [u8]) -> Keyboard fails { vmm.snapshot.Bad } {
+    if saved.len() < 4 || saved.len() > 4 + BUFFER_SIZE || saved[2] > 1 { fail .Contents }
+    let k = Keyboard { control: saved[0], output: saved[1], command: if saved[2] == 1 { .Some(saved[3]) } else { .None } }
+    for b in saved[4..] { k.data.push_back(b) }
+    k
+}
+
+/// Leaves `byte` as the only one to read.
+priv fn Keyboard.answer(mut k: Keyboard, byte: u8) {
+    k.data.clear()
+    k.data.push_back(byte)
+}
+
+priv fn Keyboard.interrupt(k: Keyboard) needs { vmm.Irq } {
+    if k.control & CTRL_INTERRUPT != 0 { vmm.Irq.raise(KEYBOARD_IRQ) }
+}

@@ -1,0 +1,30 @@
+/// Hotplugged memory in a snapshot. Its contents are in the memory file.
+namespace vmm.hotplug
+
+@derive(std.Json)
+pub struct Saved {
+    priv usable: u64
+    priv requested: u64
+    priv plugged: Vec<Range>
+}
+
+pub fn Hotplug.save(h: Hotplug) -> Saved {
+    let plugged: Vec<Range> = []
+    let i: u64 = 0
+    while i < h.blocks.len() {
+        let first = i
+        while i < h.blocks.len() && h.blocks[i] { i += 1 }
+        if i > first { plugged.push(Range { first, end: i }) } else { i += 1 }
+    }
+    Saved { usable: h.usable, requested: h.requested, plugged }
+}
+
+/// Plugs the saved blocks into a new device.
+pub fn Hotplug.restore(mut h: Hotplug, s: Saved) needs { vmm.Reclaim, vmm.Slots } fails { vmm.snapshot.Bad } {
+    if s.usable > h.size || s.usable % h.slot != 0 || s.requested > h.size || s.requested % h.block != 0 { fail .Contents }
+    h.usable = s.usable
+    h.requested = s.requested
+    for r in s.plugged {
+        if r.first >= r.end || r.end > h.blocks.len() || !h.change(r, true) { fail .Contents }
+    }
+}

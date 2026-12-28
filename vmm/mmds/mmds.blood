@@ -1,0 +1,181 @@
+/// The microVM metadata service: a JSON tree the host writes and the guest
+/// reads over HTTP.
+///
+/// `Mmds` holds the data and answers requests; one is shared by the API and all
+/// network interfaces. `Stack` is the service's end of the wire, one for each
+/// interface. Both are pure: time is an argument, in nanoseconds of any clock
+/// that never goes back.
+namespace vmm.mmds
+
+/// How much JSON the store holds unless the user sets another limit.
+pub const DEFAULT_LIMIT: u64 = 51200
+const TOKEN_PATH: str = "/latest/api/token"
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    TooLarge
+    NotInitialized
+    GetDisabled
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .TooLarge => "The MMDS patch request doesn't fit."
+        .NotInitialized => "The MMDS data store is not initialized."
+        .GetDisabled => "GET /mmds is disabled."
+    }
+}
+
+pub struct Mmds {
+    priv tree: Option<std.json.Value> = .None
+    priv limit: u64
+    priv tokens: Tokens
+    priv version: Version = .V1
+    priv imds_compat: bool = false
+    priv host_get: bool = true
+    /// Guest reads that carried a token it shouldn't have, or none.
+    pub rx_invalid_token: u64 = 0
+    pub rx_no_token: u64 = 0
+}
+
+/// A service with an empty store. `key` must be random and used once: it seals
+/// the session tokens.
+pub fn Mmds.new(key: [u8; 32], limit: u64) -> Mmds { Mmds { limit, tokens: Tokens { key } } }
+
+/// Applies all of `c` that doesn't concern the network.
+pub fn Mmds.configure(mut m: Mmds, c: Config, instance_id: str) {
+    m.version = c.version
+    m.imds_compat = c.imds_compat
+    m.host_get = !c.disable_host_get
+    m.tokens.owner = "microvmid=$instance_id"
+}
+
+/// Replaces the whole store.
+pub fn Mmds.put(mut m: Mmds, data: std.json.Value) fails { Error } { m.keep(sorted(data))? }
+
+/// Applies a JSON merge patch. On failure the store is as it was.
+pub fn Mmds.patch(mut m: Mmds, change: std.json.Value) fails { Error } {
+    let .Some(tree) = m.tree else { fail .NotInitialized }
+    let changed = merged(tree, sorted(change))
+    m.keep(move changed)?
+}
+
+/// The store as the host reads it. Nothing reads as an empty object.
+pub fn Mmds.get(m: Mmds) -> str fails { Error } {
+    if !m.host_get { fail .GetDisabled }
+    match m.tree { .Some(tree) if !tree.is_null() => tree.encode(), _ => "{}" }
+}
+
+priv fn Mmds.keep(mut m: Mmds, move tree: std.json.Value) fails { Error } {
+    if tree.encode().len() > m.limit { fail .TooLarge }
+    m.tree = .Some(tree)
+}
+
+/// An error as the API reports it.
+pub fn Error.refusal(e: Error) -> vmm.api.Refused {
+    match e {
+        .TooLarge => vmm.api.Refused { why: "MMDS limit exceeded error: ${e.message()}", status: 413 }
+        .NotInitialized => vmm.api.Refused { why: "MMDS error: ${e.message()}" }
+        .GetDisabled => vmm.api.Refused { why: "MMDS error: ${e.message()}", status: 405 }
+    }
+}
+
+/// What to do about the bytes a client sent.
+pub struct Answer {
+    /// How many of them were the request.
+    priv used: u64
+    priv response: Vec<u8>
+    /// They weren't a request: answer, then listen to nothing more.
+    priv fatal: bool = false
+}
+
+/// Answers the request at the start of `input` once it's there whole.
+pub fn Mmds.answer(mut m: Mmds, input: [u8], now: u64) -> Option<Answer> {
+    match try Request.parse(input) {
+        .Ok(.None) => .None
+        .Ok(.Some((request, used))) => {
+            let response = m.respond(request, now)
+            response.version = request.version.clone()
+            .Some(Answer { used, response: response.encode() })
+        }
+        .Err(BadRequest { status, why }) => {
+            // Firecracker labels these as JSON, though they aren't.
+            let response = Response { status, json: true, body: why.clone() }
+            .Some(Answer { used: input.len(), response: response.encode(), fatal: true })
+        }
+    }
+}
+
+priv fn Mmds.respond(mut m: Mmds, r: Request, now: u64) -> Response {
+    if r.path.is_empty() { return Response { status: 400, body: "Invalid URI." } }
+    match r.method {
+        .Get => m.respond_to_get(r, now)
+        .Put => m.respond_to_put(r, now)
+        .Unsupported => Response { status: 405, headers: "Allow: GET, PUT\r\n", body: "Not allowed HTTP method." }
+    }
+}
+
+priv fn Mmds.respond_to_get(mut m: Mmds, r: Request, now: u64) -> Response {
+    let refusal: Option<str> = match r.token {
+        .Some(token) if m.tokens.accept(token, now) => .None
+        .Some(_) => {
+            m.rx_invalid_token += 1
+            .Some("MMDS token not valid.")
+        }
+        .None => {
+            m.rx_no_token += 1
+            .Some("No MMDS token provided. Use `X-metadata-token` or `X-aws-ec2-metadata-token` header to specify the session token.")
+        }
+    }
+    // V1 only counts such reads, so that users can tell when V2 is safe.
+    if m.version is .V2 {
+        if move refusal is .Some(why) { return Response { status: 401, body: why } }
+    }
+    let path = single_slashes(r.path)
+    let end = if path.ends_with("/") { path.len() - 1 } else { path.len() }
+    let empty = std.json.Value.Null
+    let tree: view std.json.Value = match m.tree { .Some(tree) => tree, .None => empty }
+    let .Some(found) = find(tree, path[0..end]) else { return not_found(r.path) }
+    if r.json && !m.imds_compat { return Response { json: true, body: found.encode() } }
+    match imds(found) {
+        .Some(body) => Response { json: r.json, body }
+        .None => Response { status: 501, body: "Cannot retrieve value. The value has an unsupported type." }
+    }
+}
+
+/// The only thing a guest can `PUT` is a request for a token.
+priv fn Mmds.respond_to_put(mut m: Mmds, r: Request, now: u64) -> Response {
+    if r.forwarded is .Some(name) {
+        return Response { status: 400, body: "Invalid header. Reason: Unsupported header name. Key: $name" }
+    }
+    if single_slashes(r.path) != TOKEN_PATH { return not_found(r.path) }
+    let .Some((name, value)) = r.ttl else {
+        return Response {
+            status: 400
+            body: "Token time to live value not found. Use `X-metadata-token-ttl-seconds` or `X-aws-ec2-metadata-token-ttl-seconds` header to specify the token's lifetime."
+        }
+    }
+    let seconds = (try std.num.parse_u64(value)).ok() ?? u64.MAX
+    if seconds > u32.MAX.to_u64() {
+        return Response { status: 400, body: "Invalid header. Reason: Invalid value. Key:$name; Value:$value" }
+    }
+    try {
+        Response { headers: "$name: $seconds\r\n", body: m.tokens.issue(seconds.to_u32(), now)? }
+    } catch {
+        BadTtl { .. } => Response {
+            status: 400
+            body: "Invalid time to live value provided for token: $seconds. Please provide a value between 1 and $TTL_MAX."
+        }
+        // Only a wrong key or nonce length gets here, and ours are right.
+        _ => Response { status: 400, body: "Failed to encrypt token." }
+    }
+}
+
+priv fn not_found(path: str) -> Response { Response { status: 404, body: "Resource not found: $path." } }
+
+/// Collapses each run of slashes in `path` into one.
+priv fn single_slashes(path: str) -> str {
+    let out = path.clone()
+    while out.contains("//") { out = out.replace("//", "/") }
+    out
+}

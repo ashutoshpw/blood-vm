@@ -1,0 +1,47 @@
+/// Session tokens. A token is its expiry time, sealed with AES-256-GCM, so the
+/// service keeps no list of the tokens it gave out.
+namespace vmm.mmds
+
+const NONCE_SIZE: u64 = 12
+/// A nonce, eight bytes of expiry and the tag.
+const TOKEN_SIZE: u64 = NONCE_SIZE + 8 + std.crypto.AEAD_TAG_LEN
+/// Longer tokens aren't worth decoding.
+const TOKEN_TEXT_MAX: u64 = 70
+const TTL_MAX: u64 = 21600
+const NS_PER_MS: u64 = 1_000_000
+
+@derive(Copy, Eq, Show)
+pub struct BadTtl { priv seconds: u32 }
+
+pub struct Tokens {
+    priv key: [u8; 32]
+    /// Binds tokens to one microVM.
+    priv owner: str = ""
+    /// Tokens issued so far. Counting is what keeps nonces unique under `key`.
+    priv issued: u64 = 0
+}
+
+/// Issues a token good for `seconds` from `now`, in nanoseconds.
+pub fn Tokens.issue(mut t: Tokens, seconds: u32, now: u64) -> str fails { BadTtl, std.crypto.AeadError } {
+    if seconds == 0 || seconds.to_u64() > TTL_MAX { fail BadTtl { seconds } }
+    t.issued += 1
+    let nonce = std.bytes.Bytes.zeroed(NONCE_SIZE)
+    nonce.put_u64_le(0, t.issued)
+    let expiry = std.bytes.Bytes.new()
+    expiry.push_u64_le(now / NS_PER_MS + seconds.to_u64() * 1000)
+    let token = nonce.clone()
+    std.crypto.aes_gcm_seal(t.key, nonce, t.owner, expiry, mut token)?
+    std.enc.base64_str(token.view_of(), .Standard)
+}
+
+/// Whether this service issued `text` and it hasn't expired at `now`.
+pub fn Tokens.accept(t: Tokens, text: str, now: u64) -> bool {
+    if text.len() > TOKEN_TEXT_MAX { return false }
+    let token = (try std.enc.base64_decode_vec(text, .Standard)).ok() ?? []
+    if token.len() != TOKEN_SIZE { return false }
+    let expiry = std.bytes.Bytes.new()
+    match try std.crypto.aes_gcm_open(t.key, token[..NONCE_SIZE], t.owner, token[NONCE_SIZE..], mut expiry) {
+        .Ok(_) => std.bytes.load_u64_le(expiry, 0) > now / NS_PER_MS
+        .Err(_) => false
+    }
+}

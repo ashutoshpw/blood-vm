@@ -1,0 +1,31 @@
+/// The network device in a snapshot.
+namespace vmm.net
+
+@derive(std.Json)
+pub struct Saved {
+    priv rx_limiter: vmm.RateLimiter
+    priv tx_limiter: vmm.RateLimiter
+    priv buffers: Vec<vmm.virtio.Chain>
+    priv filled: u16
+    priv held: u64
+}
+
+pub fn Net.save(n: Net, now: u64) -> Saved {
+    let buffers: Vec<vmm.virtio.Chain> = []
+    for i in 0..n.buffers.len() { if n.buffers.get(i) is .Some(chain) { buffers.push(chain.to_owned()) } }
+    Saved { rx_limiter: n.rx_limiter.save(now), tx_limiter: n.tx_limiter.save(now), buffers, filled: n.filled, held: n.held }
+}
+
+/// Continues with `s` on a new host interface.
+pub fn Net.restore(mut n: Net, move s: Saved, now: u64) {
+    n.reset()
+    n.rx_limiter = vmm.RateLimiter.restore(s.rx_limiter, now)
+    n.tx_limiter = vmm.RateLimiter.restore(s.tx_limiter, now)
+    n.filled = s.filled
+    n.held = s.held
+    for chain in s.buffers {
+        n.room += chain.writable_len()
+        for s in chain.writable { n.segments.push(s) }
+        n.buffers.push_back(chain.clone())
+    }
+}

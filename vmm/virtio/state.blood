@@ -1,0 +1,61 @@
+/// The transport and queues of a virtio device in a snapshot. The model behind
+/// it is rebuilt from the configuration.
+namespace vmm.virtio
+
+/// The state that depends on the driver, and configuration space.
+pub fn Device.save(d: Device) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(d.kind)
+    w.push_u64_le(d.features)
+    w.push_u64_le(d.acked)
+    for x in [d.status, d.interrupt, d.offered_page, d.acked_page, d.selected, d.generation] { w.push_u32_le(x) }
+    vmm.snapshot.push_part(mut w, d.config)
+    w.push_u32_le(d.queues.len().to_u32())
+    for q in d.queues {
+        for x in [q.size, q.next_avail, q.next_used, q.signalled] { w.push_u16_le(x) }
+        w.push_u8(if q.ready { 1 } else { 0 })
+        w.push_u8(if q.event_index { 1 } else { 0 })
+        w.push_u8(if q.unfinished { 1 } else { 0 })
+        for x in [q.desc, q.avail, q.used] { w.push_u64_le(x) }
+    }
+    w.into_vec()
+}
+
+/// Puts `saved` into `d`, a new device built from the same configuration. The
+/// queues need no checks here: a device never trusts them anyway.
+pub fn Device.restore(mut d: Device, saved: [u8]) fails { vmm.snapshot.Bad } {
+    let r = std.bytes.Reader.new(saved)
+    if !(d.read(mut r) is .Some(_)) || !r.is_empty() { fail .Contents }
+}
+
+priv fn Device.read(mut d: Device, mut r: std.bytes.Reader) -> Option<()> {
+    if r.u32_le()? != d.kind { return .None }
+    let offered = r.u64_le()?
+    let acked = r.u64_le()?
+    // The driver relies on what it was offered, so this host must offer it too.
+    if offered != d.features || acked & ~offered != 0 { return .None }
+    d.acked = acked
+    d.status = r.u32_le()?
+    d.interrupt = r.u32_le()?
+    d.offered_page = r.u32_le()?
+    d.acked_page = r.u32_le()?
+    d.selected = r.u32_le()?
+    d.generation = r.u32_le()?
+    let config = vmm.snapshot.read_part(mut r)?
+    if config.len() != d.config.len() { return .None }
+    d.config = config.to_vec()
+    if r.u32_le()?.to_u64() != d.queues.len() { return .None }
+    for q in mut d.queues {
+        q.size = r.u16_le()?
+        q.next_avail = r.u16_le()?
+        q.next_used = r.u16_le()?
+        q.signalled = r.u16_le()?
+        q.ready = r.bool()?
+        q.event_index = r.bool()?
+        q.unfinished = r.bool()?
+        q.desc = r.u64_le()?
+        q.avail = r.u64_le()?
+        q.used = r.u64_le()?
+    }
+    .Some(())
+}

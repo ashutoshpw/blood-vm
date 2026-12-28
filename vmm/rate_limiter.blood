@@ -1,0 +1,177 @@
+/// Token buckets that cap a device's operations and bytes per second.
+///
+/// A device takes tokens before it serves a request. When they run out it puts
+/// the request back and tries again at `blocked_until`.
+namespace vmm
+
+/// Nanoseconds on a clock that never goes back.
+pub shareable service Clock { fn now() -> u64 }
+
+const MS: u64 = 1_000_000
+/// How long a device waits once a bucket is empty.
+const RETRY: u64 = 100 * MS
+
+/// Holds `size` tokens and refills from empty in `refill` nanoseconds. A `size`
+/// of zero means no limit.
+@derive(std.Json, Copy)
+priv struct Bucket {
+    size: u64 = 0
+    refill: u64 = 0
+    /// Extra tokens spent first and never refilled.
+    burst: u64 = 0
+    burst_size: u64 = 0
+    budget: u64 = 0
+    /// Up to when refilled tokens have been counted.
+    counted: u64 = 0
+}
+
+priv enum Taken {
+    Yes
+    No
+    /// The request is larger than the bucket. It may pass, but the device must
+    /// then wait until the excess has been paid back.
+    Debt { wait: u64 }
+}
+
+priv fn bucket(from: Option<vmm.config.TokenBucket>, now: u64) -> Bucket {
+    let .Some(c) = from else { return Bucket {} }
+    if c.size == 0 || c.refill_time == 0 || c.refill_time > u64.MAX / MS { return Bucket {} }
+    let burst = c.one_time_burst ?? 0
+    Bucket { size: c.size, refill: c.refill_time * MS, burst, burst_size: burst, budget: c.size, counted: now }
+}
+
+/// `a * b / c` through a 128-bit product; `u64.MAX` if it doesn't fit.
+priv fn scale(a: u64, b: u64, c: u64) -> (u64, u64) {
+    try { std.u64.div_rem_wide(a.mul_wide(b), c)? } catch {
+        std.DivByZero {} => (u64.MAX, 0)
+        std.Overflow {} => (u64.MAX, 0)
+    }
+}
+
+/// How long `tokens` take to refill, rounded up.
+priv fn Bucket.time_for(b: Bucket, tokens: u64) -> u64 {
+    let (time, rest) = scale(tokens, b.refill, b.size)
+    if rest == 0 { time } else { time + 1 }
+}
+
+priv fn top_up(mut b: Bucket, now: u64) {
+    let elapsed = now.saturating_sub(b.counted)
+    if elapsed >= b.refill {
+        b.budget = b.size
+        b.counted = now
+        return
+    }
+    let (tokens, _) = scale(elapsed, b.size, b.refill)
+    // Advancing only by what these tokens took keeps the fraction for next time.
+    b.counted += b.time_for(tokens)
+    b.budget = std.num.min(b.budget.saturating_add(tokens), b.size)
+}
+
+priv fn Bucket.take(mut b: Bucket, now: u64, wanted: u64) -> Taken {
+    if b.size == 0 { return .Yes }
+    if b.burst >= wanted && b.burst > 0 {
+        b.burst -= wanted
+        b.counted = now
+        return .Yes
+    }
+    let tokens = wanted - b.burst
+    b.burst = 0
+    if tokens > b.budget { top_up(mut b, now) }
+    if tokens > b.size {
+        let owed = tokens - b.budget
+        b.budget = 0
+        return .Debt { wait: b.time_for(owed) }
+    }
+    if tokens > b.budget { return .No }
+    b.budget -= tokens
+    .Yes
+}
+
+priv fn Bucket.give_back(mut b: Bucket, tokens: u64) {
+    if b.burst > 0 {
+        b.burst = std.num.min(b.burst.saturating_add(tokens), b.burst_size)
+    } else {
+        b.budget = std.num.min(b.budget.saturating_add(tokens), b.size)
+    }
+}
+
+/// Limits one queue. Every time is one of `vmm.Clock`'s.
+@derive(std.Json, Copy)
+pub struct RateLimiter {
+    priv bandwidth: Bucket = Bucket {}
+    priv ops: Bucket = Bucket {}
+    /// When to serve the queue again; zero if nothing waits.
+    pub blocked_until: u64 = 0
+}
+
+pub fn RateLimiter.none() -> RateLimiter { RateLimiter {} }
+
+pub fn RateLimiter.new(from: Option<vmm.config.RateLimiter>, now: u64) -> RateLimiter {
+    let .Some(c) = from else { return RateLimiter.none() }
+    RateLimiter { bandwidth: bucket(c.bandwidth, now), ops: bucket(c.ops, now) }
+}
+
+/// The limiter for a snapshot. Hosts' clocks differ, so it says how long ago
+/// tokens were counted and how long the wait still is.
+pub fn RateLimiter.save(l: RateLimiter, now: u64) -> RateLimiter {
+    let out = l.shifted(now)
+    if l.blocked_until != 0 { out.blocked_until = std.num.max(l.blocked_until.saturating_sub(now), 1) }
+    out
+}
+
+/// Turns what `save` returned back into a limiter.
+pub fn RateLimiter.restore(saved: RateLimiter, now: u64) -> RateLimiter {
+    let out = saved.shifted(now)
+    if saved.blocked_until != 0 { out.blocked_until = now.saturating_add(saved.blocked_until) }
+    out
+}
+
+/// Turns points in time into how long ago they were, and back.
+priv fn RateLimiter.shifted(l: RateLimiter, now: u64) -> RateLimiter {
+    let out = l
+    out.bandwidth.counted = now.saturating_sub(l.bandwidth.counted)
+    out.ops.counted = now.saturating_sub(l.ops.counted)
+    out
+}
+
+/// Replaces the buckets `from` names, which start full. A bucket of size zero
+/// lifts that limit.
+pub fn RateLimiter.update(mut l: RateLimiter, from: vmm.config.RateLimiter, now: u64) {
+    if from.bandwidth is .Some(_) { l.bandwidth = bucket(from.bandwidth, now) }
+    if from.ops is .Some(_) { l.ops = bucket(from.ops, now) }
+}
+
+/// Takes one operation of `bytes`. Returns false, taking nothing, if it must wait.
+pub fn RateLimiter.take(mut l: RateLimiter, bytes: u64) -> bool needs { vmm.Clock } {
+    if l.is_blocked() { return false }
+    // Without limits nobody needs to know the time.
+    if l.ops.size == 0 && l.bandwidth.size == 0 { return true }
+    let now = vmm.Clock.now()
+    if l.ops.take(now, 1) is .No {
+        l.blocked_until = now.saturating_add(RETRY)
+        return false
+    }
+    match l.bandwidth.take(now, bytes) {
+        .Yes => true
+        .No => {
+            l.ops.give_back(1)
+            l.blocked_until = now.saturating_add(RETRY)
+            false
+        }
+        .Debt { wait } => { l.blocked_until = now.saturating_add(wait); true }
+    }
+}
+
+/// Undoes a `take` whose operation shouldn't count.
+pub fn RateLimiter.give_back(mut l: RateLimiter, bytes: u64) {
+    l.ops.give_back(1)
+    l.bandwidth.give_back(bytes)
+}
+
+/// Whether `take` would refuse. Ends a wait that is over.
+pub fn RateLimiter.is_blocked(mut l: RateLimiter) -> bool needs { vmm.Clock } {
+    if l.blocked_until == 0 { return false }
+    if vmm.Clock.now() < l.blocked_until { return true }
+    l.blocked_until = 0
+    false
+}

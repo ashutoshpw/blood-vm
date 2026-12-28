@@ -1,0 +1,96 @@
+/// Sets of guest pages: one bit each, or runs of neighbours as first page and
+/// length. Lists of runs are in order and don't overlap.
+namespace vmm.pages
+
+/// The marked pages among the first `count` as runs.
+pub fn runs(bits: [u64], count: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at = next(bits, count, 0, true)
+    while at < count {
+        let end = next(bits, count, at, false)
+        out.push((at, end - at))
+        at = next(bits, count, end, true)
+    }
+    out
+}
+
+/// Marks page `i`.
+pub fn mark(mut bits: [u64], i: u64) { bits[i / 64] |= 1 << (i % 64) }
+
+/// The first page from `from` on that is `marked` or not, or `count`.
+priv fn next(bits: [u64], count: u64, from: u64, marked: bool) -> u64 {
+    let page = from
+    while page < count {
+        let word = if marked { bits[page / 64] } else { ~bits[page / 64] }
+        let left = word >> (page % 64)
+        if left != 0 { return std.num.min(page + left.trailing_zeros(), count) }
+        page = (page / 64 + 1) * 64
+    }
+    count
+}
+
+/// The part of `runs` among the `count` pages from `from` on, counted from there.
+pub fn within(runs: [(u64, u64)], from: u64, count: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for (first, len) in runs {
+        let start = std.num.max(first, from)
+        let end = std.num.min(first + len, from + count)
+        if start < end { out.push((start - from, end - start)) }
+    }
+    out
+}
+
+/// `runs` less the pages of `others`.
+pub fn without(runs: [(u64, u64)], others: [(u64, u64)]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    for (first, len) in runs {
+        let at = first
+        let end = first + len
+        while i < others.len() && others[i].0 + others[i].1 <= at { i += 1 }
+        // The last of them may reach into the next run.
+        let k = i
+        while k < others.len() && others[k].0 < end {
+            if others[k].0 > at { out.push((at, others[k].0 - at)) }
+            at = std.num.max(at, others[k].0 + others[k].1)
+            k += 1
+        }
+        if at < end { out.push((at, end - at)) }
+    }
+    out
+}
+
+/// The pages of either list, and the gaps of up to `gap` pages between them.
+pub fn joined(a: [(u64, u64)], b: [(u64, u64)], gap: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let (i, k) = (0u64, 0u64)
+    while i < a.len() || k < b.len() {
+        let next = if k == b.len() || i < a.len() && a[i].0 <= b[k].0 { i += 1; a[i - 1] } else { k += 1; b[k - 1] }
+        let n = out.len()
+        if n != 0 && next.0 <= out[n - 1].0 + out[n - 1].1 + gap {
+            out[n - 1].1 = std.num.max(out[n - 1].1, next.0 + next.1 - out[n - 1].0)
+        } else {
+            out.push(next)
+        }
+    }
+    out
+}
+
+/// The blocks of `size` pages, counted from page 0, with at least `least` pages
+/// in `runs`, as runs of pages.
+pub fn dense(runs: [(u64, u64)], size: u64, least: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let (block, has) = (0u64, 0u64)
+    for (first, len) in runs {
+        let at = first
+        while at < first + len {
+            if at / size != block { block = at / size; has = 0 }
+            let end = std.num.min(first + len, (block + 1) * size)
+            let before = has
+            has += end - at
+            if before < least && has >= least { out.push((block * size, size)) }
+            at = end
+        }
+    }
+    joined(out, [], 0)
+}

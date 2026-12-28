@@ -1,0 +1,115 @@
+/// The device tree of an arm64 microVM.
+namespace vmm.fdt
+
+const GIC: u32 = 1
+const CLOCK: u32 = 2
+
+const SPI: u32 = 0
+const PPI: u32 = 1
+const EDGE: u32 = 1
+const LEVEL: u32 = 4
+
+/// What the tree needs to know about the machine.
+pub struct Machine {
+    pub cpus: u64
+    pub ram_size: u64
+    pub bootargs: str
+    /// Guest address and length of the initial ramdisk.
+    pub initrd: Option<(u64, u64)> = .None
+    pub serial: bool = true
+    pub virtio: u32 = 0
+    pub seed: [u8; 64]
+    /// The guest starts at EL2, where HVC would call the guest itself.
+    pub nested: bool = false
+}
+
+pub fn describe(m: Machine) -> Vec<u8> {
+    let w = Writer.new()
+    w.node("") { mut w =>
+        w.text("compatible", ["linux,dummy-virt"])
+        w.cells("#address-cells", [2])
+        w.cells("#size-cells", [2])
+        w.cells("interrupt-parent", [GIC])
+        w.node("cpus") { mut w =>
+            w.cells("#address-cells", [2])
+            w.cells("#size-cells", [0])
+            for i in 0..m.cpus {
+                w.node("cpu@${hex(i)}") { mut w =>
+                    w.text("device_type", ["cpu"])
+                    w.text("compatible", ["arm,arm-v8"])
+                    w.text("enable-method", ["psci"])
+                    w.words("reg", [(i & 0xf) | (i >> 4 << 8)])
+                }
+            }
+        }
+        w.node("memory@ram") { mut w =>
+            w.text("device_type", ["memory"])
+            w.words("reg", [vmm.layout.DRAM_START + vmm.layout.SYSTEM_SIZE, m.ram_size - vmm.layout.SYSTEM_SIZE])
+        }
+        w.node("chosen") { mut w =>
+            w.text("bootargs", [m.bootargs.clone()])
+            if m.initrd is .Some((at, len)) {
+                w.words("linux,initrd-start", [at])
+                w.words("linux,initrd-end", [at + len])
+            }
+            w.bytes("rng-seed", m.seed)
+        }
+        w.node("intc") { mut w =>
+            w.text("compatible", ["arm,gic-v3"])
+            w.empty("interrupt-controller")
+            w.cells("#interrupt-cells", [3])
+            w.words("reg", [vmm.layout.GIC_DIST, vmm.layout.GIC_DIST_SIZE, vmm.layout.GIC_REDIST, m.cpus * vmm.layout.GIC_REDIST_SIZE])
+            w.cells("phandle", [GIC])
+            w.cells("#address-cells", [2])
+            w.cells("#size-cells", [2])
+            w.empty("ranges")
+            w.cells("interrupts", [PPI, 9, LEVEL])
+        }
+        w.node("timer") { mut w =>
+            w.text("compatible", ["arm,armv8-timer"])
+            w.empty("always-on")
+            w.cells("interrupts", [PPI, 13, LEVEL, PPI, 14, LEVEL, PPI, 11, LEVEL, PPI, 10, LEVEL])
+        }
+        w.node("apb-pclk") { mut w =>
+            w.text("compatible", ["fixed-clock"])
+            w.cells("#clock-cells", [0])
+            w.cells("clock-frequency", [24_000_000])
+            w.text("clock-output-names", ["clk24mhz"])
+            w.cells("phandle", [CLOCK])
+        }
+        w.node("psci") { mut w =>
+            w.text("compatible", ["arm,psci-0.2"])
+            w.text("method", [if m.nested { "smc" } else { "hvc" }])
+        }
+        if m.serial {
+            w.node("uart@${hex(vmm.layout.SERIAL)}") { mut w =>
+                w.text("compatible", ["ns16550a"])
+                w.words("reg", [vmm.layout.SERIAL, vmm.layout.MMIO_SLOT])
+                w.cells("clocks", [CLOCK])
+                w.text("clock-names", ["apb_pclk"])
+                w.cells("interrupts", [SPI, vmm.layout.SERIAL_IRQ, EDGE])
+            }
+        }
+        platform(mut w)
+        for i in 0..m.virtio {
+            let at = vmm.layout.VIRTIO_START + i.to_u64() * vmm.layout.MMIO_SLOT
+            w.node("virtio_mmio@${hex(at)}") { mut w =>
+                w.empty("dma-coherent")
+                w.text("compatible", ["virtio,mmio"])
+                w.words("reg", [at, vmm.layout.MMIO_SLOT])
+                w.cells("interrupts", [SPI, vmm.layout.VIRTIO_IRQ + i, EDGE])
+                w.cells("interrupt-parent", [GIC])
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Unit addresses are lowercase hex without leading zeros.
+priv fn hex(x: u64) -> str {
+    let digits: u64 = 1
+    while digits < 16 && x >> (digits * 4) != 0 { digits += 1 }
+    let out = ""
+    for i in 0..digits { out.push_byte(std.enc.hex_digit_lower(x >> ((digits - 1 - i) * 4) & 0xf)) }
+    out
+}
