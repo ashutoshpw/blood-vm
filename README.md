@@ -2,27 +2,21 @@
 
 [![CI](https://github.com/ashutoshpw/bloodvm/actions/workflows/ci.yml/badge.svg)](https://github.com/ashutoshpw/bloodvm/actions/workflows/ci.yml)
 
-BloodVM is a virtual machine monitor for microVMs, written from scratch in [Blood](https://blood-lang.org). It speaks [Firecracker](https://github.com/firecracker-microvm/firecracker)'s API and takes its command line and configuration files, so existing tools can drive it. It has no dependencies besides Blood's standard library.
+BloodVM runs Linux microVMs on Linux with KVM and on Apple silicon Macs with Hypervisor.framework. It’s written in [Blood](https://blood-lang.org) and uses only the Blood standard library.
 
-> **Experimental.** BloodVM has not had a security audit. Don't run untrusted guests on it yet.
+You can boot a guest from a JSON file or control it over a Unix socket. BloodVM implements a subset of Firecracker 1.19’s API, CLI and configuration format. Check [compatibility and known gaps](docs/status.md) before using existing tooling.
+
+> **Experimental.** Run only trusted guests. BloodVM has not undergone a security audit.
 
 [![Animated preview of BloodVM booting a Linux microVM from a configuration file](docs/media/bloodvm.webp)](docs/media/bloodvm.mp4)
 
-[Watch the 24-second launch video](docs/media/bloodvm.mp4) for an illustrated walkthrough of booting a microVM, using the Firecracker API, and preparing a snapshot while Linux runs.
-
-## Features
-
-- Linux guests on KVM (x86-64 and arm64) and on macOS with Apple silicon
-- Virtio block, network, vsock, entropy, balloon, persistent memory and memory hotplug
-- Full and differential snapshots, restored from a file or by a page fault handler
-- Metadata service, rate limiters, logs and metrics
-- Seccomp filters on by default, and a jailer
-
-[docs/status.md](docs/status.md) lists what is tested and what is missing. The largest gaps are CPU templates, PCI and asynchronous block I/O.
+[Watch the 24-second launch video](docs/media/bloodvm.mp4) to see how to boot a guest, control it through the API and prepare a snapshot while Linux runs.
 
 ## Quickstart
 
-On Linux with KVM, x86-64 or arm64. This downloads BloodVM and some 150 MB of guest, Ubuntu 24.04 from Firecracker's public test images, and boots it. You need write access to `/dev/kvm`: `sudo usermod -aG kvm $USER`, then log in again.
+Boot Ubuntu 24.04 on an **x86-64 or arm64 Linux host**. You’ll need `curl`, `tar` and write access to `/dev/kvm`. If your system uses the `kvm` group, run `sudo usermod -aG kvm "$USER"` and log out and back in.
+
+The following commands download BloodVM v0.1.0 and about 150 MB of guest files from Firecracker’s public test images. The guest uses two vCPUs, 512 MiB of RAM and a read-only root disk.
 
 ```sh
 mkdir bloodvm-quickstart && cd bloodvm-quickstart
@@ -41,64 +35,71 @@ EOF
 ./bloodvm --no-api --config-file vm.json
 ```
 
-You are logged in as root on the guest's console. `reboot` ends the VM.
+The guest opens a root shell on the serial console. Run `reboot` in the guest to exit.
+
+## Choose a launch mode
+
+From the quickstart directory, use the configuration file to start immediately.
+
+```sh
+./bloodvm --no-api --config-file vm.json
+```
+
+For API control, start the monitor in a separate session and configure the guest through the socket.
+
+```sh
+./bloodvm --api-sock /tmp/bloodvm.sock
+```
+
+Follow [Firecracker’s API walkthrough](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/getting-started.md) with the socket path above. BloodVM also supports [preparing snapshots and recording working sets](docs/architecture.md#prepare-a-snapshot-while-the-guest-runs) on Linux.
+
+## What’s included
+
+- Virtio block, network, vsock, entropy, balloon, persistent memory and memory hotplug.
+- Full and differential snapshots with file-backed restore or a user-space page fault handler.
+- A metadata service, rate limiters, logs and metrics.
+- Default seccomp filters on Linux and a separate jailer.
+
+Platform support varies. PCI, CPU templates and asynchronous block I/O are among the [unsupported features](docs/status.md#unsupported-features).
+
+## Build from source
+
+From the repository root, install Blood and Zig into `.toolchain` and add Blood to your shell’s path.
+
+```sh
+tools/setup.sh
+export PATH="$PWD/.toolchain/blood/bin:$PATH"
+```
+
+Choose the command for your target. For Linux builds, the cross-compiler scripts expect Clang 16 or newer at `/usr/bin/clang`. Check with `/usr/bin/clang --version`.
+
+| Target | Command | Monitor |
+| --- | --- | --- |
+| Linux x86-64 | `tools/build-linux.sh x86_64` | `.build/bloodvm-x86_64` |
+| Linux arm64 | `tools/build-linux.sh aarch64` | `.build/bloodvm-aarch64` |
+| macOS on Apple silicon | `tools/build-mac.sh` on the Mac | `.build/bloodvm` |
+
+See [how to run the tests](docs/status.md#checks) for unit tests and guest requirements.
 
 ## Performance
 
-Compared with Firecracker 1.19.0 on the same machine, taking turns, medians:
+In the recorded nested KVM tests, BloodVM reduced snapshot pauses and disk usage. Starting from scratch took about as long as Firecracker, and BloodVM generally used more private monitor memory.
 
-| | x86-64 (AMD EPYC 9355P) | arm64 (Apple M5) |
+| Selected x86-64 measurements | BloodVM | Firecracker 1.19.0 |
 | --- | --- | --- |
-| First use of free memory after a restore | 6-7x faster | 8.8x faster |
-| Longest standstill of a busy VM for its first snapshot, copied ahead | 12x shorter (24-27 ms against 299-323 ms) | 16x shorter or more |
-| Full snapshot | 3-4x faster | 3x faster |
-| Longest wait of a web client during a snapshot, Python on Ubuntu | 1.8-2x shorter, 4x copied ahead | not measured |
-| Size of a full snapshot, 512 MiB guest | 4.5x smaller | 4.6x smaller |
-| Read 1 MiB from disk into scattered pages | 3.4x faster | 5.7x faster |
-| Read 4 KiB from disk | 1.7x faster | 1.6x faster |
-| Ping | 1.7x faster | 1.6x faster |
-| `InstanceStart`, configured 50 ms ahead | 15-20x faster | 12-22x faster |
-| Launch, configure and start at once | level | level |
-| Restore until the guest answers | level; Node.js on Ubuntu up to 1.1x slower | up to 1.4x faster |
-| Private memory of the monitor | 1.2x more | 1.7x more |
+| Longest guest pause during the first snapshot, BloodVM using `/snapshot/prepare` | 24–27 ms | 299–323 ms |
+| Full snapshot of a 512 MiB Linux guest, new file on `tmpfs` | 33–41 ms | 121–137 ms |
+| Snapshot disk usage for that guest | 114 MiB | 512 MiB |
+| Private memory per monitor | 323 kB | 261 kB |
 
-- The short standstill uses `PUT /snapshot/prepare`, an addition to Firecracker's API that copies memory while the VM runs. It needs `track_dirty_pages`.
-- First use of free memory needs huge pages on the host (`transparent_hugepage` at `madvise` or `always`).
-- `InstanceStart` is fast because BloodVM builds the VM as soon as it is configured. That helps those who configure VMs ahead of time.
-- Both machines run KVM nested, inside a virtual machine. Bare metal has not been measured, and gains that come from fewer VM exits should be smaller there.
+Both monitors ran on the same virtualized AMD host. Results may differ on bare metal. See [benchmarks and methodology](docs/benchmarks.md) for arm64, service latency, I/O and raw data.
 
-[docs/benchmarks.md](docs/benchmarks.md) has the method and all results. To measure the start of a VM on your own Linux machine, with [Firecracker's release](https://github.com/firecracker-microvm/firecracker/releases/tag/v1.19.0), a C compiler and Python 3:
+## Further reading
 
-```sh
-tests/compare.sh path/to/bloodvm path/to/firecracker
-```
-
-## Building
-
-On Linux, or on a Mac with Apple silicon. Building for Linux also needs Clang.
-
-```sh
-tools/setup.sh                 # Blood and Zig, into .toolchain
-export PATH="$PWD/.toolchain/blood/bin:$PATH"
-tools/build-linux.sh x86_64    # static Linux programs, or aarch64
-tools/build-mac.sh             # for macOS, on a Mac
-```
-
-## Usage
-
-```sh
-bloodvm --no-api --config-file vm.json     # start a VM from a file
-bloodvm --api-sock /tmp/bloodvm.sock       # or configure it through the API
-```
-
-The API is Firecracker's: see [its documentation](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/getting-started.md).
-
-## Documentation
-
-- [Architecture](docs/architecture.md)
-- [Status and tests](docs/status.md)
-- [Benchmarks](docs/benchmarks.md)
-- [Notes on Blood](docs/blood-notes.md)
+- [Architecture](docs/architecture.md) covers startup, device I/O and snapshot internals.
+- [Status and tests](docs/status.md) lists verified configurations and open gaps.
+- [Blood language notes](docs/blood-notes.md) collects compiler and runtime details for contributors.
+- [Release notes for v0.1.0](docs/releases/v0.1.0.md) describe the Linux packages.
 
 ## License
 
