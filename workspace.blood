@@ -1,4 +1,4 @@
 Workspace {
-    members: ["vmm", "host", "bloodvm", "seccompiler", "jailer"]
+    members: ["vmm", "host", "bloodvm", "seccompiler", "jailer", "tests/probe"]
     toolchain: "0.0.23"
 }

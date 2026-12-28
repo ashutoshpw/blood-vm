@@ -1,0 +1,118 @@
+#!/bin/busybox sh
+# PID 1 of the integration-test guest. Checks each device from the inside and
+# prints one "ok NAME" or "not ok NAME" line per check.
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t devtmpfs dev /dev; mount -t proc proc /proc; mount -t sysfs sys /sys
+dmesg -n 1
+# On x86-64 the power button is Ctrl+Alt+Del, which must not reset the guest here.
+[ "$(uname -m)" != x86_64 ] || { echo 0 > /proc/sys/kernel/ctrl-alt-del; trap '' INT; }
+check() { name=$1; shift; if "$@" >/dev/null 2>&1; then echo "ok $name"; else echo "not ok $name"; fi; }
+arg() { tr ' ' '\n' < /proc/cmdline | sed -n "s/^$1=//p"; }
+
+check cpus test "$(nproc)" = "$(arg t.cpus)"
+if [ -n "$(arg t.disk)" ]; then
+  check disk-size test "$(cat /sys/block/vda/size)" = "$(arg t.disk)"
+  check disk-read sh -c 'dd if=/dev/vda bs=16 count=1 2>/dev/null | grep -q BLOODVM-DISK-OK'
+  dd if=/dev/urandom of=/tmp.bin bs=64k count=32 2>/dev/null
+  dd if=/tmp.bin of=/dev/vda bs=64k seek=1 conv=fsync 2>/dev/null
+  echo 3 > /proc/sys/vm/drop_caches
+  dd if=/dev/vda of=/back.bin bs=64k skip=1 count=32 2>/dev/null
+  check disk-write-read cmp /tmp.bin /back.bin
+  # A test that can't know the image's inode leaves the placeholder.
+  [ "$(arg t.serial)" = SERIAL ] || check disk-serial test "$(cat /sys/block/vda/serial)" = "$(arg t.serial)"
+fi
+if [ -e /sys/class/misc/hw_random/rng_available ]; then
+  check rng-present grep -q virtio /sys/class/misc/hw_random/rng_available
+  check rng-read sh -c 'test $(dd if=/dev/hwrng bs=512 count=1 2>/dev/null | wc -c) = 512'
+fi
+if [ -x /bin/vsock ]; then
+  vsock serve 70 8 & served=$!
+  check vsock-to-host vsock call 52 1000000 8
+  check vsock-refused sh -c '! timeout 5 vsock call 53 1 1'
+  check vsock-from-host wait $served
+fi
+mem_total() { sed -n 's/MemTotal: *\([0-9]*\).*/\1/p' /proc/meminfo; }
+if [ -n "$(arg t.memory)" ]; then
+  # Without the 32 MiB balloon this guest has some 235 MB.
+  n=0; while [ "$(mem_total)" -gt 215000 ] && [ $n -lt 30 ]; do sleep 0.1; n=$((n+1)); done
+  check balloon-inflated test "$(mem_total)" -lt 215000
+  # The 3 MiB file is rounded up to 4 MiB.
+  check pmem-size test "$(cat /sys/block/pmem0/size)" = 8192
+  check pmem-read sh -c 'dd if=/dev/pmem0 bs=16 count=1 2>/dev/null | grep -q BLOODVM-PMEM-OK'
+  dd if=/dev/urandom of=/tmp.bin bs=64k count=8 2>/dev/null
+  check pmem-write dd if=/tmp.bin of=/dev/pmem0 bs=64k seek=1 conv=fsync
+  echo 3 > /proc/sys/vm/drop_caches
+  dd if=/dev/pmem0 of=/back.bin bs=64k skip=1 count=8 2>/dev/null
+  check pmem-write-read cmp /tmp.bin /back.bin
+  check hotplug-present sh -c 'ls -d /sys/bus/virtio/drivers/virtio_mem/virtio*'
+  if [ "$(uname -m)" = aarch64 ]; then
+    check rtc-name grep -q pl031 /sys/class/rtc/rtc0/name
+    # The kernel set its clock from the RTC at boot; 1700000000 is in 2023.
+    check rtc-time sh -c 't=$(cat /sys/class/rtc/rtc0/since_epoch); d=$(($(date +%s) - t)); [ $t -gt 1700000000 ] && [ $d -ge -2 ] && [ $d -le 2 ]'
+    check power-button grep -q gpio-keys /proc/bus/input/devices
+  else check keyboard-port test -e /sys/bus/serio/devices/serio0; fi
+  check vmgenid sh -c 'ls -d /sys/bus/platform/drivers/vmgenid/*vmgenid /sys/bus/platform/drivers/vmgenid/VMGENCTR* 2>/dev/null | grep -q .'
+  check vmclock sh -c 'dd if=/dev/vmclock0 bs=4 count=1 2>/dev/null | grep -q VCLK'
+fi
+if [ -n "$(arg t.wait)" ]; then
+  # tests/api.sh drives the monitor meanwhile and ends with the power button.
+  if [ -n "$(arg t.spin)" ]; then for _ in $(seq "$(nproc)"); do while :; do :; done & done; fi
+  /bin/boot-timer
+  echo "guest waiting"
+  check power-button sh -c "test \$(timeout $(arg t.wait) dd if=/dev/input/event0 bs=24 count=1 | wc -c) = 24"
+  check disk-refreshed test "$(cat /sys/block/vdb/size)" = "$(arg t.resized)"
+  [ -z "$(arg t.reserial)" ] || check disk-serial-refreshed sh -c 'test "$(cat /sys/block/vdb/serial)" = "$(cat /sys/block/vda/serial)"'
+fi
+# A counter on every CPU, long enough to take a snapshot meanwhile. Then every
+# device must go on where the snapshot left it.
+if [ -n "$(arg t.count)" ]; then
+  if [ -x /bin/vsock ]; then vsock wait 52 > /held & held=$!; until [ -s /held ]; do usleep 10000; done; fi
+  if [ -e /sys/class/net/eth0 ]; then ip addr add 172.16.0.2/24 dev eth0; ip link set eth0 up; check net-before-count ping -c 2 -i 0.1 -W 2 172.16.0.1; fi
+  cat > /count.sh <<'S'
+i=0; before=0
+while [ $i -lt $2 ]; do
+  i=$((i + 1)); now=$(cut -d. -f1 /proc/uptime)
+  [ $now -ge $before ] && [ $now -le $((before + 2)) ] || [ $before = 0 ] || echo "time-jump $before $now"
+  before=$now; echo "count $1 $i"; usleep 20000
+done
+S
+  echo online_movable > /sys/devices/system/memory/auto_online_blocks
+  echo "guest waits for memory"
+  n=0; while [ "$(mem_total)" -lt 380000 ] && [ $n -lt 100 ]; do usleep 50000; n=$((n+1)); done
+  # Most of this file ends up in the memory just plugged in.
+  dd if=/dev/urandom of=/big bs=1M count=80 2>/dev/null; md5sum /big > /sum
+  counters=
+  for cpu in $(seq 0 $(($(nproc) - 1))); do sh /count.sh $cpu "$(arg t.count)" & counters="$counters $!"; done
+  wait $counters
+  check memory-after-count md5sum -c /sum
+  check hotplugged-after-count test "$(mem_total)" -gt 380000
+  dd if=/tmp.bin of=/dev/vda bs=64k seek=1 conv=fsync 2>/dev/null
+  dd if=/tmp.bin of=/dev/pmem0 bs=64k seek=1 conv=fsync 2>/dev/null
+  echo 3 > /proc/sys/vm/drop_caches
+  size=$(stat -c %s /tmp.bin)
+  check disk-after-count sh -c "dd if=/dev/vda bs=64k skip=1 count=$((size >> 16)) 2>/dev/null | cmp - /tmp.bin"
+  check pmem-after-count sh -c "dd if=/dev/pmem0 bs=64k skip=1 count=$((size >> 16)) 2>/dev/null | cmp - /tmp.bin"
+  check rng-after-count sh -c 'test $(dd if=/dev/hwrng bs=512 count=1 2>/dev/null | wc -c) = 512'
+  if [ -x /bin/vsock ]; then
+    check vsock-ended-by-snapshot timeout 5 sh -c "while kill -0 $held; do usleep 10000; done"
+    check vsock-after-count vsock call 52 1000000 8
+  fi
+  if [ -e /sys/class/net/eth0 ]; then
+    check net-after-count ping -c 5 -i 0.1 -W 2 172.16.0.1
+    ip route add 169.254.169.254 dev eth0
+    echo "metadata $(timeout 5 wget -q -O - http://169.254.169.254/name)"
+  fi
+  dmesg | grep -q 'virtual machine fork' && echo "guest knows it was restored"
+  timeout 20 dd if=/dev/input/event0 bs=24 count=1 > /key 2>/dev/null & key=$!
+  # Nobody keeps a press for a reader that isn't there yet.
+  until ls -l /proc/[0-9]*/fd 2>/dev/null | grep -q /dev/input/event0; do usleep 10000; done
+  echo "guest waits for the button"
+  wait $key
+  check power-button-after-count test "$(stat -c %s /key)" = 24
+fi
+[ -x /extra.sh ] && . /extra.sh
+echo "guest done"
+# An x86-64 guest has no other way to end its monitor.
+[ "$(arg t.end)" = reboot ] || [ "$(uname -m)" = x86_64 ] && reboot -f
+poweroff -f

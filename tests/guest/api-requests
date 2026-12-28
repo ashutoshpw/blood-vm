@@ -1,0 +1,197 @@
+# Sent to BloodVM and to Firecracker by tests/parity.sh, which compares the
+# answers. Sourced after tests/guest/api-client, with $sock, $metrics and $out set.
+
+# HTTP itself.
+raw 'GET / HTTP/1.1\r\n\r\n'
+raw 'GET / HTTP/1.0\r\n\r\n'
+raw 'GET / HTTP/2.0\r\n\r\n'
+raw 'GET /\r\n\r\n'
+raw 'HEAD / HTTP/1.1\r\n\r\n'
+raw 'POST / HTTP/1.1\r\n\r\n'
+raw 'get / HTTP/1.1\r\n\r\n'
+raw 'GET http://localhost/version HTTP/1.1\r\n\r\n'
+raw 'GET version HTTP/1.1\r\n\r\n'
+raw 'GET  /version HTTP/1.1\r\n\r\n'
+raw 'GET /version HTTP/1.1 \r\n\r\n'
+raw '\r\n\r\n'
+raw 'PUT /logger HTTP/1.1\r\nContent-Length: -1\r\n\r\n'
+raw 'PUT /logger HTTP/1.1\r\nContent-Length: abc\r\n\r\n'
+raw 'PUT /logger HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}'
+raw 'PUT /logger HTTP/1.1\r\nContent-Length: 99999\r\n\r\n'
+raw 'PUT /logger HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n'
+raw 'PUT /logger HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n'
+raw 'PUT /logger HTTP/1.1\r\nTransfer-Encoding: identity\r\nContent-Length: 2\r\n\r\n{}'
+raw 'PUT /logger HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n{}'
+raw 'PUT /logger HTTP/1.1\r\nExpect: 103-checkpoint\r\nContent-Length: 2\r\n\r\n{}'
+raw 'PUT /logger HTTP/1.1\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\n{}'
+raw 'PUT /logger HTTP/1.1\r\nAccept: text/html\r\nContent-Length: 2\r\n\r\n{}'
+raw 'PUT /logger HTTP/1.1\r\nAccept-Encoding: gzip;q=0\r\nContent-Length: 2\r\n\r\n{}'
+raw 'PUT /logger HTTP/1.1\r\nAccept-Encoding: identity;q=0\r\nContent-Length: 2\r\n\r\n{}'
+raw 'GET / HTTP/1.1\r\nBroken\r\n\r\n'
+raw 'GET / HTTP/1.1\r\n: x\r\n\r\n'
+raw 'GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n'
+raw 'GET / HTTP/1.1\r\ncontent-length: 2\r\n\r\n{}'
+raw 'PUT /logger HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}'
+raw 'PUT /logger HTTP/1.1\r\nContent-Length: 0\r\n\r\n'
+raw 'GET /version HTTP/1.1\r\n\r\nGET /machine-config HTTP/1.1\r\n\r\n'
+raw 'GET /version HTTP/1.1\n\n'
+raw "GET /$(head -c 1100 /dev/zero | tr '\0' a) HTTP/1.1\r\n\r\n"
+raw "GET /version HTTP/1.1\r\nX: $(head -c 1100 /dev/zero | tr '\0' a)\r\n\r\n"
+raw 'PUT /logger HTTP/1.1\r\nContent-Length: 2\r\n\r\n\377\376'
+
+# Paths.
+req GET /nothing
+req GET //version/
+req GET /version/extra
+req GET '/version?x=1'
+req GET /vm
+req GET /vm/config/extra
+req GET /machine-config/x
+req PUT /drives '{}'
+req PUT /drives/ '{}'
+req PUT '/drives/a-b' '{}'
+req PUT /nothing '{}'
+req PUT /machine-config
+req PATCH /machine-config
+req PATCH /machine-config '{}'
+req PATCH /vm
+req DELETE /drives
+req DELETE /drives/x
+req DELETE /machine-config
+req GET / '{}'
+
+# Machine and boot source.
+req GET /machine-config
+req PUT /machine-config '{}'
+req PUT /machine-config 'not json'
+req PUT /machine-config '{"vcpu_count": 2}'
+req PUT /machine-config '{"vcpu_count": 0, "mem_size_mib": 256}'
+req PUT /machine-config '{"vcpu_count": 33, "mem_size_mib": 256}'
+req PUT /machine-config '{"vcpu_count": -1, "mem_size_mib": 256}'
+req PUT /machine-config '{"vcpu_count": 70000, "mem_size_mib": 256}'
+req PUT /machine-config '{"vcpu_count": "2", "mem_size_mib": 256}'
+req PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 0}'
+req PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 99999999999}'
+req PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 256, "smt": true}'
+req PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 256, "foo": 1}'
+req PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 255, "huge_pages": "2M"}'
+req PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 256, "huge_pages": "3M"}'
+req PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 256, "cpu_template": "T2"}'
+req PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 256, "cpu_template": "None"}'
+req PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 256, "pcie_hotplug_ports": 1}'
+req PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 256, "vcpu_count": 3}'
+req PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 256, "track_dirty_pages": true}'
+req GET /machine-config
+req PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 256}'
+req PATCH /machine-config '{"mem_size_mib": 200}'
+req PATCH /machine-config '{"vcpu_count": 0}'
+req GET /machine-config
+req GET /vm/config
+req PUT /actions '{"action_type": "InstanceStart"}'
+req PUT /boot-source '{}'
+req PUT /boot-source '{"kernel_image_path": "/none"}'
+req PUT /boot-source '{"kernel_image_path": "/guest/Image", "initrd_path": "/none"}'
+req PUT /boot-source '{"kernel_image_path": "/guest/Image", "extra": 1}'
+req PUT /boot-source '{"kernel_image_path": "/guest/vm1.json"}'
+req PUT /actions '{"action_type": "InstanceStart"}'
+req PUT /boot-source '{"kernel_image_path": "/guest/Image", "initrd_path": "/guest/test-initrd", "boot_args": "console=ttyS0 reboot=k panic=1 i8042.dumbkbd quiet t.cpus=2 t.wait=30 t.resized=2"}'
+
+# Devices.
+req PUT /drives/data '{"drive_id": "data"}'
+req PUT /drives/data '{"drive_id": "data", "is_root_device": false}'
+req PUT /drives/data '{"drive_id": "other", "is_root_device": false, "path_on_host": "/guest/disk.img"}'
+req PUT /drives/data '{"drive_id": "data", "is_root_device": false, "path_on_host": "/none"}'
+req PUT /drives/data '{"drive_id": "data", "is_root_device": false, "path_on_host": "/guest/disk.img", "cache_type": "Bad"}'
+req PUT /drives/data '{"drive_id": "data", "is_root_device": false, "path_on_host": "/guest/disk.img", "is_read_only": false, "cache_type": "Writeback"}'
+req PUT /drives/root '{"drive_id": "root", "is_root_device": true, "path_on_host": "/guest/disk.img", "is_read_only": true}'
+req PUT /drives/root2 '{"drive_id": "root2", "is_root_device": true, "path_on_host": "/guest/disk.img"}'
+req PUT /drives/root '{"drive_id": "root", "is_root_device": false, "path_on_host": "/guest/disk.img", "is_read_only": true}'
+req PATCH /drives/data '{"drive_id": "data", "path_on_host": "/guest/disk.img"}'
+req PUT /entropy '{"x": 1}'
+req PUT /entropy '{}'
+req PUT /serial '{"x": 1}'
+req PUT /serial "{\"serial_out_path\": \"$out\"}"
+req PUT /network-interfaces/eth0 '{"iface_id": "eth1", "host_dev_name": "tap0"}'
+req PUT /network-interfaces/eth0 '{"iface_id": "eth0"}'
+req PUT /network-interfaces/eth0 '{"iface_id": "eth0", "host_dev_name": "tap0", "guest_mac": "zz"}'
+req PUT /vsock '{"guest_cid": 3}'
+req PUT /balloon '{"amount_mib": 1}'
+req PUT /balloon '{"amount_mib": 100000, "deflate_on_oom": true}'
+req PATCH /balloon '{"amount_mib": 1}'
+req PATCH /balloon/statistics '{"stats_polling_interval_s": 1}'
+req GET /balloon
+req GET /balloon/statistics
+req GET /balloon/x
+req GET /balloon/hinting
+req GET /balloon/hinting/status
+req GET /balloon/hinting/x
+req PATCH /balloon/hinting/start
+req PATCH /balloon/hinting/x '{}'
+req PUT /pmem/p '{"id": "p"}'
+req PATCH /pmem/p '{"id": "p"}'
+req PUT /mmds/config '{"network_interfaces": []}'
+req PUT /mmds/config '{"network_interfaces": ["eth9"]}'
+req PUT /mmds/config '{"network_interfaces": ["eth9"], "ipv4_address": "1.2.3.4"}'
+req PUT /mmds/x '{}'
+req PUT /cpu-config 'x'
+req GET /hotplug/memory
+req PUT /hotplug/memory '{"total_size_mib": 1}'
+req PUT /hotplug/memory '{"total_size_mib": 1024, "block_size_mib": 3}'
+req PATCH /hotplug/memory '{"requested_size_mib": 1}'
+req PUT /hotplug/other '{}'
+req PUT /snapshot '{}'
+req PUT /snapshot/x '{}'
+req PUT /snapshot/create '{"snapshot_path": "/tmp/s"}'
+req PUT /snapshot/create '{"snapshot_path": "/tmp/s", "mem_file_path": "/tmp/m"}'
+req PUT /snapshot/load '{"snapshot_path": "/tmp/s"}'
+req PUT /snapshot/load '{"snapshot_path": "/tmp/s", "mem_file_path": "/tmp/m", "mem_backend": {"backend_path": "/x", "backend_type": "File"}}'
+req PUT /snapshot/load '{"snapshot_path": "/tmp/s", "mem_file_path": "/tmp/m"}'
+
+# Before the start, then the start.
+req PATCH /vm '{"state": "Paused"}'
+req PATCH /vm '{"state": "x"}'
+req PUT /actions '{"action_type": "FlushMetrics"}'
+req PUT /actions '{"action_type": "SendCtrlAltDel"}'
+req PUT /actions '{"action_type": "x"}'
+req PUT /actions '{}'
+req PUT /logger '{"log_path": "/none/x"}'
+req PUT /logger '{"level": "Loud"}'
+req PUT /logger '{"level": "debug", "show_level": true, "show_log_origin": false}'
+req PUT /metrics '{}'
+req PUT /metrics '{"metrics_path": "/none/x"}'
+req PUT /metrics "{\"metrics_path\": \"$metrics\"}"
+req PUT /metrics "{\"metrics_path\": \"$metrics\"}"
+req GET /vm/config
+req GET /
+req PUT /actions '{"action_type": "InstanceStart"}'
+req GET /
+req PUT /actions '{"action_type": "InstanceStart"}'
+req PUT /actions '{"action_type": "FlushMetrics"}'
+req GET /machine-config
+req GET /vm/config
+req PATCH /machine-config '{"mem_size_mib": 200}'
+req PUT /boot-source '{"kernel_image_path": "/guest/Image"}'
+req PUT /drives/late '{"drive_id": "late", "is_root_device": false, "path_on_host": "/guest/disk.img"}'
+req DELETE /drives/data
+req PUT /entropy '{}'
+req PUT /logger '{"level": "Info"}'
+req PUT /metrics '{"metrics_path": "/tmp/m2"}'
+req PUT /serial '{}'
+req GET /balloon
+req PATCH /balloon '{"amount_mib": 1}'
+req GET /hotplug/memory
+req PATCH /drives/data '{"drive_id": "data", "path_on_host": "/none"}'
+req PATCH /drives/none '{"drive_id": "none", "path_on_host": "/guest/disk.img"}'
+req PATCH /drives/data '{"drive_id": "data"}'
+req PATCH /drives/data '{"drive_id": "data", "path_on_host": "/guest/small.img"}'
+req PATCH /network-interfaces/eth0 '{"iface_id": "eth0"}'
+req PATCH /vm '{"state": "Paused"}'
+req GET /
+req PATCH /vm '{"state": "Paused"}'
+req PATCH /vm '{"state": "Resumed"}'
+req PATCH /vm '{"state": "Resumed"}'
+req GET /
+# Pressed too early, the button goes unnoticed.
+for _ in $(seq 100); do grep -q 'guest waiting' "$out" && break; usleep 100000; done
+sleep 1
+req PUT /actions '{"action_type": "SendCtrlAltDel"}'

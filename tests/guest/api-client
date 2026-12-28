@@ -1,0 +1,15 @@
+# Shell functions that send API requests to $sock. Every request prints itself
+# and its answer.
+# The servers drop a connection as soon as the client's half closes, so `nc`
+# must see the end of its input late.
+patience=40000
+send() { { cat; usleep $patience; } | timeout 5 nc "local:$sock" 2>&1 | tr -d '\r'; echo; }
+raw() { echo ">>> raw $1"; printf "$1" | send; }
+req() {
+  echo ">>> $1 $2 $3"
+  # Starting a VM takes a busy host longer than other requests.
+  case $3 in *InstanceStart*) patience=400000;; *) patience=40000;; esac
+  if [ $# -gt 2 ]; then
+    printf '%s %s HTTP/1.1\r\nHost: localhost\r\nContent-Length: %s\r\n\r\n%s' "$1" "$2" "$(printf %s "$3" | wc -c)" "$3"
+  else printf '%s %s HTTP/1.1\r\nHost: localhost\r\n\r\n' "$1" "$2"; fi | send
+}

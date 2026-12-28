@@ -1,0 +1,7 @@
+Package {
+    name: "probe"
+    version: "0.1.0"
+    entry: "probe.main"
+    ffi: Ffi { symbols: ["syscall"] }
+    deps: [Dep { name: "vmm" }, Dep { name: "host", allow_ffi: true }]
+}

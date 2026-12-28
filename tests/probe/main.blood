@@ -1,0 +1,40 @@
+/// Proves the built-in filters on a real kernel: `probe vmm|vcpu CALL` installs
+/// one and makes a system call it should forbid. `memory` and `crash` instead do what
+/// the runtime may at any time: use much memory, and stop on a failed check.
+namespace probe
+
+pub extern service RawSys {
+    fn call(number: i64, ...a: u64, b: u64, c: u64, d: u64) -> i64 = "syscall";
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let arch: vmm.seccomp.Arch = if std.os.host_cpu() is .X86_64 { .X86_64 } else { .Aarch64 }
+    let number = vmm.seccomp.number(args[1], arch)
+    provide { host.PipeSys, host.RamSys, host.seccomp.SeccompSys, RawSys } {
+        let armed = try {
+            let filters = host.seccomp.Filters.load(vmm.seccomp.default_programs(arch)?)?
+            if args[0] == "vmm" { filters.vmm.install()? } else { filters.vcpu.install()? }
+            true
+        } catch { _ => false }
+        if !armed { return 3 }
+        match args[1] {
+            "memory" => use_memory()
+            "crash" => { let _ = args[args.len()] }
+            _ => { let _ = RawSys.call((number ?? return 2).to_i64(), 0, 0, 0, 0) }
+        }
+        std.sys.Stdio.eprintln("${args[1]} went through")
+        0
+    }
+}
+
+/// Grows, shrinks and frees blocks from a few bytes to 16 MiB.
+priv fn use_memory() {
+    let kept: Vec<Vec<u8>> = []
+    for round in 0..200 {
+        let block: Vec<u8> = []
+        let size: u64 = 16 << (round % 21)
+        while block.len() < size { block.push(7) }
+        if round % 3 == 0 { kept.push(block) }
+    }
+}

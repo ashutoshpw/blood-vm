@@ -1,0 +1,97 @@
+# What tests/parity.sh sends about resizable devices, before and while a guest
+# uses them. Sourced like tests/guest/api-requests; tests/guest/devices.sh is
+# the guest's side.
+# Waits until the answer to GET PATH has TEXT: until_has PATH TEXT
+until_has() { for _ in $(seq 100); do req GET "$1" | grep -q "$2" && return; usleep 50000; done; echo "never saw $2"; }
+# What the guest measures differs from run to run.
+rounded() { sed -E 's/"(free_memory|available_memory|total_memory|disk_caches|major_faults|minor_faults|swap_in|swap_out|[a-z]*_(scan|reclaim))":[0-9]+/"\1":N/g'; }
+
+req PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 256}'
+req PUT /boot-source '{"kernel_image_path": "/guest/Image", "initrd_path": "/guest/devices-initrd", "boot_args": "console=ttyS0 reboot=k panic=1 i8042.dumbkbd quiet t.cpus=2"}'
+req PUT /entropy '{}'
+req PUT /serial "{\"serial_out_path\": \"$out\"}"
+req PUT /metrics "{\"metrics_path\": \"$metrics\"}"
+req PUT /network-interfaces/eth0 '{"iface_id": "eth0", "host_dev_name": "tap0", "guest_mac": "06:00:ac:10:00:02"}'
+
+req PUT /balloon '{"amount_mib": 257, "deflate_on_oom": true}'
+req PUT /balloon '{"amount_mib": 1, "deflate_on_oom": true, "stats_polling_interval_s": 70000}'
+req PUT /balloon '{"amount_mib": 1, "deflate_on_oom": true}'
+req GET /balloon
+req GET /balloon/statistics
+req PATCH /balloon '{"amount_mib": 2}'
+req PUT /balloon '{"amount_mib": 0, "deflate_on_oom": false, "stats_polling_interval_s": 1, "free_page_hinting": true, "free_page_reporting": true}'
+req GET /balloon
+req PATCH /machine-config '{"mem_size_mib": 256}'
+
+req PUT /hotplug/memory '{}'
+req PUT /hotplug/memory '{"total_size_mib": 0}'
+req PUT /hotplug/memory '{"total_size_mib": 200}'
+req PUT /hotplug/memory '{"total_size_mib": 1024, "block_size_mib": 1}'
+req PUT /hotplug/memory '{"total_size_mib": 1024, "slot_size_mib": 64}'
+req PUT /hotplug/memory '{"total_size_mib": 1024, "slot_size_mib": 192}'
+req PUT /hotplug/memory '{"total_size_mib": 1024, "slot_size_mib": 256, "block_size_mib": 512}'
+req PUT /hotplug/memory '{"total_size_mib": 512, "slot_size_mib": 128, "block_size_mib": 4}'
+req GET /hotplug/memory
+req PATCH /network-interfaces/eth0 '{"iface_id": "eth0"}'
+req GET /vm/config
+req PUT /actions '{"action_type": "InstanceStart"}'
+for _ in $(seq 100); do grep -q 'guest waiting' "$out" && break; usleep 100000; done
+
+# The balloon.
+req GET /balloon
+req PATCH /balloon '{}'
+req PATCH /balloon '{"amount_mib": -1}'
+req PATCH /balloon '{"amount_mib": 769}'
+req PATCH /balloon '{"amount_mib": 64}'
+req GET /balloon
+until_has /balloon/statistics '"actual_mib":64'
+until_has /balloon/statistics '"total_memory"'
+req GET /balloon/statistics | rounded
+req PATCH /balloon/statistics '{"stats_polling_interval_s": 0}'
+req PATCH /balloon/statistics '{"stats_polling_interval_s": 2}'
+req GET /balloon
+until_has /balloon/statistics '"actual_mib":64'
+usleep 300000
+req PATCH /balloon '{"amount_mib": 0}'
+until_has /balloon/statistics '"actual_mib":0'
+req GET /balloon/statistics | rounded
+usleep 300000
+
+# Hinting: a run ends when the guest acknowledges or the host says so.
+req GET /balloon/hinting/status
+req PATCH /balloon/hinting/start '{"acknowledge_on_stop": false}'
+until_has /balloon/hinting/status '"guest_cmd":0'
+req GET /balloon/hinting/status
+req PATCH /balloon/hinting/stop
+until_has /balloon/hinting/status '"host_cmd":1'
+req GET /balloon/hinting/status
+req PATCH /balloon/hinting/start
+until_has /balloon/hinting/status '"host_cmd":1'
+req GET /balloon/hinting/status
+req PATCH /balloon/hinting/start '{"acknowledge_on_stop": 1}'
+req PATCH /balloon/hinting/stop '{}'
+
+# Rate limits. The guest's upload at the end shows that the last one holds.
+req PATCH /network-interfaces/eth9 '{"iface_id": "eth9"}'
+req PATCH /network-interfaces/eth0 '{"iface_id": "eth9"}'
+req PATCH /network-interfaces/eth0 '{"iface_id": "eth0", "host_dev_name": "tap0"}'
+req PATCH /network-interfaces/eth0 '{"iface_id": "eth0", "rx_rate_limiter": {"bandwidth": {"size": 1000}}}'
+req PATCH /network-interfaces/eth0 '{"iface_id": "eth0", "rx_rate_limiter": {}, "tx_rate_limiter": {"ops": {"size": 1000, "refill_time": 100}}}'
+req PATCH /network-interfaces/eth0 '{"iface_id": "eth0", "tx_rate_limiter": {"ops": {"size": 0, "refill_time": 0}, "bandwidth": {"size": 100000, "refill_time": 500}}}'
+req GET /vm/config
+
+# Memory.
+req GET /hotplug/memory
+req PATCH /hotplug/memory '{}'
+req PATCH /hotplug/memory '{"requested_size_mib": 3}'
+req PATCH /hotplug/memory '{"requested_size_mib": 516}'
+req PATCH /hotplug/memory '{"requested_size_mib": 256}'
+until_has /hotplug/memory '"plugged_size_mib":256'
+req GET /hotplug/memory
+usleep 300000
+req PATCH /hotplug/memory '{"requested_size_mib": 0}'
+until_has /hotplug/memory '"plugged_size_mib":0'
+req GET /hotplug/memory
+req PUT /hotplug/memory '{"total_size_mib": 512}'
+for _ in $(seq 100); do grep -q 'net-limited' "$out" && break; usleep 100000; done
+req PUT /actions '{"action_type": "FlushMetrics"}'
