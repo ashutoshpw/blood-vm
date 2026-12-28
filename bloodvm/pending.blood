@@ -1,0 +1,21 @@
+/// The one place that answers requests for what BloodVM doesn't have yet.
+///
+/// Once a feature exists, take its actions out here and handle them where
+/// `configure` (before the start) or `operate` (after it) handle the others.
+namespace bloodvm
+
+pub fn pending(a: vmm.api.Action) -> str fails { vmm.api.Refused } {
+    let what = match a {
+        .Unplug { .. } | .SetDrive { .. } | .SetNetwork { .. } | .SetPmem { .. } => fail vmm.api.Refused { why: "PCI is not enabled" }
+        .PatchPmem { .. } => "pmem rate limiters"
+        .SetCpuConfig { .. } => "custom CPU templates"
+        _ => "this request"
+    }
+    fail vmm.api.not_built(what)
+}
+
+/// Refuses a configuration file that asks for them.
+pub fn check_pending(c: vmm.config.Config) fails { vmm.api.Refused } {
+    if c.cpu_config is .Some(_) { fail vmm.api.not_built("custom CPU templates") }
+    if !c.passthrough.is_empty() { fail vmm.api.not_built("device passthrough") }
+}

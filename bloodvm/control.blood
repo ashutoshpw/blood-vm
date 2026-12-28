@@ -1,0 +1,410 @@
+/// The control plane: the API socket, the microVM's configuration and its state.
+/// All of it lives on the main thread.
+namespace bloodvm
+
+/// The API version BloodVM implements. Clients choose their requests by it.
+const API_VERSION: str = "1.19.0"
+const VERSION: str = "0.1.0"
+
+const CLIENTS_MAX: u64 = 10
+const READ_SIZE: u64 = 4096
+const HERE: str = "bloodvm/control.blood"
+
+@derive(Copy, Eq, Show)
+pub enum VmState { NotStarted, Running, Paused }
+
+priv struct Client {
+    pub fd: i32
+    /// Bytes not understood yet.
+    pub input: Vec<u8> = []
+    /// Bytes not sent yet.
+    pub output: Vec<u8> = []
+    /// The client has been told to send the body it announced.
+    pub invited: bool = false
+    /// The request being answered uses something deprecated.
+    pub deprecated: bool = false
+    /// Nothing more will be read.
+    pub done: bool = false
+}
+
+pub linear struct Control {
+    /// The listening socket, or -1 without an API.
+    listener: i32 = -1
+    clients: Vec<Client> = []
+    body_limit: u64
+    pub config: vmm.config.Config
+    pub mmds: vmm.mmds.Mmds
+    pub state: VmState = .NotStarted
+    pub journal: Journal
+    pub meters: vmm.metrics.Meters
+    /// Where the guest's serial output goes.
+    pub console: i32 = 1
+    pub boot_timer: bool
+    /// How the terminal was before the guest got it.
+    pub terminal: Option<host.Terminal> = .None
+    /// The client that asked for the start, or a snapshot, while that is under way.
+    starting: Option<u64> = .None
+    /// The snapshot to start from.
+    pub loading: Option<vmm.api.LoadSnapshot> = .None
+    /// The memory being copied while the VM runs.
+    pub preparing: Option<Preparing> = .None
+    /// The configuration has begun, so no snapshot can take its place.
+    shaped: bool = false
+    /// A configuration file describes the VM, which starts at once.
+    pub from_file: bool = false
+    /// Building the VM failed, and nothing has changed since.
+    pub hopeless: bool = false
+    /// What the next VM is made from, if it exists already.
+    pub blank: Option<host.Blank> = .None
+    /// When the start was asked for, and the CPU time used by then.
+    start_ns: u64 = 0
+    start_cpu_ns: u64 = 0
+}
+
+/// Every service the control plane needs besides the VM's.
+pub bundle ControlHost = { JournalHost, std.sys.Fs, host.ClockSys }
+
+pub fn Control.new(o: Options) -> Control needs { ControlHost, std.sys.Random } fails { vmm.api.Refused } {
+    // The console and the log share standard output. A reader that falls behind
+    // loses some of it, but doesn't hold up the guest.
+    let _ = try host.dont_block(1)
+    let mmds = open_mmds(o)?
+    let meters = vmm.metrics.Meters.new()
+    let journal = Journal.new(o.id, meters)
+    let c = Control { body_limit: o.http_api_max_payload_size, config: vmm.config.Config { drives: [] }, mmds, journal, meters, boot_timer: o.boot_timer }
+    errdefer c.close()
+    c.journal.set_logger(vmm.config.Logger {
+        log_path: o.log_path.clone()
+        level: o.level.clone()
+        show_level: .Some(o.show_level)
+        show_log_origin: .Some(o.show_log_origin)
+        module: o.module.clone()
+    })?
+    c.log("Running BloodVM v$VERSION")
+    if o.metrics_path is .Some(path) { c.journal.set_metrics(vmm.config.Metrics { metrics_path: path.clone() })? }
+    if o.metadata is .Some(path) { c.load_metadata(path)? }
+    if o.start_time_us is .Some(us) {
+        // The jailer reads the same clock.
+        let now = std.perf.now_ns() / 1000
+        if now > us { c.meters.set(vmm.metrics.slot("api_server.process_startup_time_us"), now - us) }
+    }
+    if o.start_time_cpu_us is .Some(us) {
+        let used = host.cpu_time_ns() / 1000
+        if used > us { c.meters.set(vmm.metrics.slot("api_server.process_startup_time_cpu_us"), used - us + (o.parent_cpu_time_us ?? 0)) }
+    }
+    if !o.no_api {
+        c.listener = match try host.open_socket(o.api_sock) {
+            .Ok(fd) => fd
+            .Err(_) => fail vmm.api.Refused { why: "Failed to open the API socket at: ${o.api_sock}. Check that it is not already used." }
+        }
+        c.log("Listening on API socket (${std.json.encode(o.api_sock)}).")
+    }
+    c
+}
+
+pub fn Control.close(move c: Control) needs { host.PipeSys } {
+    for client in c.clients { let _ = host.PipeSys.close(client.fd) }
+    if c.listener >= 0 { let _ = host.PipeSys.close(c.listener) }
+    let Control { meters, .. } = move c
+    meters.release()
+}
+
+pub fn Control.log(c: Control, message: str) needs { JournalHost } { c.write(.Info, message) }
+pub fn Control.warn(c: Control, message: str) needs { JournalHost } { c.write(.Warn, message) }
+
+priv fn Control.write(c: Control, level: vmm.log.Level, message: str) needs { JournalHost } {
+    if !c.journal.write(level, HERE, message) { c.meters.add(vmm.metrics.slot("logger.missed_log_count"), 1) }
+}
+
+pub fn Control.flush_metrics(mut c: Control) needs { JournalHost } { c.journal.flush(c.meters, c.config) }
+
+/// What to wait for: the listening socket, then the clients.
+pub fn Control.watches(c: Control) -> Vec<host.Watch> {
+    let on: Vec<host.Watch> = [host.Watch { fd: c.listener }]
+    for one in c.clients { on.push(host.Watch { fd: one.fd, writes: !one.output.is_empty() }) }
+    on
+}
+
+/// Moves what the sockets have and take. `ready` follows `watches`.
+pub fn Control.exchange(mut c: Control, ready: [bool]) needs { ControlHost } {
+    for i in 0..c.clients.len() {
+        if !ready[i + 1] { continue }
+        c.send(i)
+        // Answers first: a client that doesn't take them can't queue more requests.
+        if !c.clients[i].done && c.clients[i].output.is_empty() { c.receive(i) }
+    }
+    if ready[0] {
+        while host.accept(c.listener) is .Some(fd) {
+            c.clients.push(Client { fd })
+            // One that just hung up leaves room, though `sweep` hasn't seen it yet.
+            let open: u64 = 0
+            for one in c.clients { if !one.done { open += 1 } }
+            if open > CLIENTS_MAX {
+                let i = c.clients.len() - 1
+                c.clients[i].done = true
+                c.respond(i, (vmm.api.NotHttp { why: "Too many open connections." }).response(503))
+            }
+        }
+    }
+}
+
+/// Closes the connections that are finished. Client numbers change here only.
+pub fn Control.sweep(mut c: Control) needs { host.PipeSys } {
+    let i: u64 = 0
+    while i < c.clients.len() {
+        if c.clients[i].done && c.clients[i].output.is_empty() {
+            let _ = host.PipeSys.close(c.clients[i].fd)
+            let _ = try c.clients.remove(i)
+            c.renumber(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn Control.receive(mut c: Control, i: u64) needs { host.PipeSys } {
+    let buffer: [u8; 4096] = [0; 4096]
+    match try host.PipeSys.read(c.clients[i].fd, mut buffer) {
+        .Ok(n) if n > 0 => c.clients[i].input.push_bytes(buffer[0..n.to_u64()])
+        .Err(e) if e.code == std.os.EAGAIN || e.code == std.os.EINTR => {}
+        _ => { c.clients[i].done = true }
+    }
+}
+
+priv fn Control.send(mut c: Control, i: u64) needs { host.PipeSys } {
+    let sent: u64 = 0
+    while sent < c.clients[i].output.len() {
+        match try host.PipeSys.write(c.clients[i].fd, c.clients[i].output[sent..c.clients[i].output.len()]) {
+            .Ok(n) if n > 0 => { sent += n.to_u64() }
+            .Err(e) if e.code == std.os.EINTR => {}
+            .Err(e) if e.code == std.os.EAGAIN => break
+            // The client is gone.
+            _ => {
+                sent = c.clients[i].output.len()
+                c.clients[i].input.clear()
+                c.clients[i].done = true
+            }
+        }
+    }
+    c.clients[i].output = c.clients[i].output[sent..c.clients[i].output.len()].to_vec()
+}
+
+priv fn Control.respond(mut c: Control, i: u64, r: vmm.api.Response) needs { host.PipeSys } {
+    c.clients[i].output.push_bytes(std.bytes.of_str(r.text()))
+    c.send(i)
+}
+
+/// The next action a client asks for and the client's number. Requests that
+/// can't be understood or come at the wrong time are answered here.
+pub fn Control.next(mut c: Control) -> Option<(u64, vmm.api.Action)> needs { ControlHost } {
+    for i in 0..c.clients.len() {
+        // Its next request waits for the answer to this one.
+        if c.is_preparing_for(i) { continue }
+        loop {
+            // A client that doesn't read its answers gets no more of them.
+            if c.clients[i].output.len() > READ_SIZE { break }
+            match try vmm.api.read_request(c.clients[i].input, c.body_limit) {
+                .Err(e) => {
+                    c.clients[i].input.clear()
+                    c.clients[i].done = true
+                    c.respond(i, e.response(400))
+                    break
+                }
+                .Ok(.Partial { expects }) => {
+                    if expects { c.invite(i) }
+                    break
+                }
+                .Ok(.Whole { request, used, expects }) => {
+                    if expects { c.invite(i) }
+                    c.clients[i].invited = false
+                    c.clients[i].input = c.clients[i].input[used..c.clients[i].input.len()].to_vec()
+                    if c.understand(i, request) is .Some(action) { return .Some((i, action)) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn Control.invite(mut c: Control, i: u64) needs { host.PipeSys } {
+    if c.clients[i].invited { return }
+    c.clients[i].invited = true
+    c.clients[i].output.push_bytes(std.bytes.of_str(vmm.api.CONTINUE))
+    c.send(i)
+}
+
+priv fn Control.understand(mut c: Control, i: u64, r: vmm.api.Request) -> Option<vmm.api.Action> needs { ControlHost } {
+    c.log("The API server received a ${r.describe()}.")
+    let counter = r.counter()
+    if !counter.is_empty() { c.meters.add(vmm.metrics.slot("${counter}_count"), 1) }
+    match try vmm.api.route(r) {
+        .Err(e) => {
+            if !counter.is_empty() && r.method != .Get { c.meters.add(vmm.metrics.slot("${counter}_fails"), 1) }
+            c.clients[i].deprecated = false
+            c.answer(i, .Err(e.clone()))
+            .None
+        }
+        .Ok(call) => {
+            c.clients[i].deprecated = call.deprecated is .Some(_)
+            if call.deprecated is .Some(why) {
+                c.meters.add(vmm.metrics.slot("deprecated_api.deprecated_http_api_calls"), 1)
+                c.write(.Warn, why)
+            }
+            if (try call.action.check_phase(c.state != .NotStarted)) is .Err(e) {
+                c.answer(i, .Err(e.clone()))
+                return .None
+            }
+            .Some(call.action)
+        }
+    }
+}
+
+/// Answers client `i`: a JSON document, nothing, or the reason why not.
+pub fn Control.answer(mut c: Control, i: u64, result: Result<str, vmm.api.Refused>) needs { ControlHost } {
+    let r = match result {
+        .Ok(body) if body.is_empty() => vmm.api.Response.done()
+        .Ok(body) => vmm.api.Response.json(body.clone())
+        .Err(e) => vmm.api.Response.fault(e.status, e.why)
+    }
+    match result {
+        .Ok(_) => c.log("The request was executed successfully. Status code: ${if r.status == 204 { "204 No Content" } else { "200 OK" }}.")
+        .Err(e) => c.write(.Error, "Received Error. Status code: ${e.status} ${status_name(e.status)}. Message: ${e.why}")
+    }
+    r.deprecated = c.clients[i].deprecated
+    c.respond(i, r)
+}
+
+priv fn status_name(status: u16) -> str {
+    match status { 405 => "Method Not Allowed", 413 => "Payload too large", _ => "Bad Request" }
+}
+
+/// Why `await_start` returned.
+@derive(Copy, Eq, Show)
+pub enum Wish {
+    /// A client asked for the start.
+    Start
+    /// A client asked for a snapshot, which `Control.loading` names.
+    Load
+    /// The configuration is no longer the one the staged VM was built from.
+    Changed
+    /// Nothing was asked for a while, so there is time to build the VM.
+    Quiet
+}
+
+/// How long the clients must be silent before the VM is built. Requests that
+/// follow each other closely never wait for that.
+const QUIET_MS: i32 = 2
+
+/// Serves the API until a client asks for the start or, if a VM is `staged`,
+/// changes what it was built from.
+pub fn Control.await_start(mut c: Control, staged: bool) -> Wish needs { ControlHost } fails { std.os.Errno } {
+    let stale = false
+    loop {
+        while c.next() is .Some((i, action)) {
+            if action is .Start {
+                c.starting = .Some(i)
+                c.begin()
+                return if stale { .Changed } else { .Start }
+            }
+            if action is .LoadSnapshot { load } {
+                if c.shaped {
+                    c.answer(i, .Err(vmm.api.Refused { why: "Load snapshot error: Loading a microVM snapshot not allowed after configuring boot-specific resources." }))
+                    continue
+                }
+                c.starting = .Some(i)
+                c.loading = .Some(load.clone())
+                c.begin()
+                return .Load
+            }
+            // As in Firecracker, these two leave room for a snapshot.
+            if action.shapes_vm() && !(action is .SetSerial { .. } | .SetCpuConfig { .. }) { c.shaped = true }
+            let result = try c.configure(action)
+            if result is .Ok(_) && action.shapes_vm() {
+                stale = staged
+                c.hopeless = false
+            }
+            c.answer(i, result)
+        }
+        if stale { return .Changed }
+        c.sweep()
+        let buildable = !staged && !c.hopeless && c.config.boot_source is .Some(_)
+        let ready = host.wait_any(c.watches(), if buildable { QUIET_MS } else { c.journal.wait_ms() })?
+        if buildable && !ready.any({ one => one }) { return .Quiet }
+        c.exchange(ready)
+        if c.journal.is_due() { c.flush_metrics() }
+    }
+}
+
+/// Whether the VM should run as soon as it is built.
+pub fn Control.is_wanted(c: Control) -> bool { c.from_file || c.starting is .Some(_) }
+
+/// Remembers when the start began, for the boot timer.
+pub fn Control.begin(mut c: Control) needs { host.ClockSys } {
+    c.start_ns = std.perf.now_ns()
+    c.start_cpu_ns = host.cpu_time_ns()
+}
+
+/// The guest runs: tells whoever asked for it.
+pub fn Control.started(mut c: Control) needs { ControlHost } {
+    c.state = .Running
+    if c.starting is .Some(i) {
+        c.starting = .None
+        c.answer(i, .Ok(""))
+    }
+    c.flush_metrics()
+}
+
+/// The snapshot is loaded, and runs unless it stays paused.
+pub fn Control.loaded(mut c: Control, move config: vmm.config.Config, running: bool) needs { ControlHost } {
+    c.config = config
+    c.started()
+    if !running { c.state = .Paused }
+    let us = (std.perf.now_ns() - c.start_ns) / 1000
+    for slot in ["latencies_us.load_snapshot", "latencies_us.vmm_load_snapshot"] { c.meters.set(vmm.metrics.slot(slot), us) }
+    c.log("'load snapshot' VMM action took $us us.")
+}
+
+/// The start failed: tells whoever asked for it.
+pub fn Control.start_failed(mut c: Control, why: str) needs { ControlHost } {
+    let .Some(i) = c.starting else { return }
+    c.starting = .None
+    c.answer(i, .Err(vmm.api.Refused { why: if c.loading is .Some(_) { "Load snapshot error: Failed to restore from snapshot: $why" } else { "Start microvm error: $why" } }))
+}
+
+pub fn Control.booted(c: Control, at: u64) needs { ControlHost } {
+    let us = (at - c.start_ns) / 1000
+    let cpu = (host.cpu_time_ns() - c.start_cpu_ns) / 1000
+    c.log("Guest-boot-time = ${pad(us)} us ${us / 1000} ms, ${pad(cpu)} CPU us ${cpu / 1000} CPU ms")
+}
+
+priv fn pad(n: u64) -> str {
+    let out = ""
+    out.push_u64_pad_start(n, 6, std.text.Char(32))
+    out
+}
+
+/// Answers the questions that make sense at any time.
+pub fn Control.tell(c: Control, a: vmm.api.Action) -> Option<str> {
+    match a {
+        .GetInfo => .Some(std.json.encode(InstanceInfo {
+            id: c.journal.format.id.clone()
+            state: match c.state { .NotStarted => "Not started", .Running => "Running", .Paused => "Paused" }
+            vmm_version: VERSION
+            app_name: "BloodVM"
+        }))
+        .GetVersion => .Some("{\"firecracker_version\":\"$API_VERSION\"}")
+        .GetMachine => .Some(c.describe_machine())
+        .GetConfig => .Some(c.config.describe().replace(std.json.encode(c.config.machine), c.describe_machine()))
+        _ => .None
+    }
+}
+
+/// The machine and, if it came from a snapshot, where its memory is.
+priv fn Control.describe_machine(c: Control) -> str {
+    let machine = std.json.encode(c.config.machine)
+    let load = c.loading
+    if load is .Some(p) { "${machine[0..machine.len() - 1]},\"mem_backend\":${std.json.encode(p.backend())}}" } else { machine }
+}
+
+@derive(std.Json)
+priv struct InstanceInfo { pub id: str, pub state: str, pub vmm_version: str, pub app_name: str }

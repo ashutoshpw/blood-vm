@@ -1,0 +1,204 @@
+/// The devices that resize or extend guest memory: the balloon, hotplugged
+/// memory and persistent memory.
+namespace bloodvm
+
+pub struct BalloonPart {
+    pub device: vmm.virtio.Device
+    pub model: vmm.balloon.Balloon
+    /// When to ask for statistics next, on the monotonic clock.
+    pub due: u64 = 0
+}
+
+/// Each list but `pmems` holds at most one device.
+pub linear struct MemoryDevices {
+    balloons: Vec<std.sync.Shared<std.sync.Mutex<BalloonPart>>>
+    hotplugs: Vec<std.sync.Shared<std.sync.Mutex<Part<vmm.hotplug.Hotplug>>>>
+    pmems: Vec<std.sync.Shared<std.sync.Mutex<Part<vmm.pmem.Pmem>>>>
+    /// The most the balloon may take: boot memory and hotpluggable memory.
+    limit_mib: u64
+}
+
+pub fn MemoryDevices.new() -> MemoryDevices {
+    MemoryDevices {
+        balloons: Vec.new_linear<std.sync.Shared<std.sync.Mutex<BalloonPart>>>()
+        hotplugs: Vec.new_linear<std.sync.Shared<std.sync.Mutex<Part<vmm.hotplug.Hotplug>>>>()
+        pmems: Vec.new_linear<std.sync.Shared<std.sync.Mutex<Part<vmm.pmem.Pmem>>>>()
+        limit_mib: 0
+    }
+}
+
+pub fn MemoryDevices.share(m: MemoryDevices) -> MemoryDevices {
+    let out = MemoryDevices.new()
+    out.limit_mib = m.limit_mib
+    for i in 0..m.balloons.len() { out.balloons.push_linear(m.balloons[i].share()) }
+    for i in 0..m.hotplugs.len() { out.hotplugs.push_linear(m.hotplugs[i].share()) }
+    for i in 0..m.pmems.len() { out.pmems.push_linear(m.pmems[i].share()) }
+    out
+}
+
+pub fn MemoryDevices.release(move m: MemoryDevices) {
+    let MemoryDevices { balloons, hotplugs, pmems, .. } = move m
+    Vec.drain_with(move balloons) { move one => std.sync.Shared.release_mutex(move one) }
+    Vec.drain_with(move hotplugs) { move one => std.sync.Shared.release_mutex(move one) }
+    Vec.drain_with(move pmems) { move one => std.sync.Shared.release_mutex(move one) }
+}
+
+/// Which of the memory devices a virtio slot holds.
+@derive(Copy)
+pub enum MemorySlot { Balloon, Hotplug, Pmem { index: u64 } }
+
+pub fn MemoryDevices.load(m: MemoryDevices, slot: MemorySlot, reg: u64, size: u8) -> u64 {
+    match slot {
+        .Balloon => std.sync.Shared.with_mutex(m.balloons[0]) { mut p => p.device.load(reg, size) }
+        .Hotplug => std.sync.Shared.with_mutex(m.hotplugs[0]) { mut p => p.device.load(reg, size) }
+        .Pmem { index } => std.sync.Shared.with_mutex(m.pmems[index]) { mut p => p.device.load(reg, size) }
+    }
+}
+
+pub fn MemoryDevices.show(m: MemoryDevices, slot: MemorySlot) needs { vmm.Irq } {
+    match slot {
+        .Balloon => std.sync.Shared.with_mutex(m.balloons[0]) { mut p => p.device.show() }
+        .Hotplug => std.sync.Shared.with_mutex(m.hotplugs[0]) { mut p => p.device.show() }
+        .Pmem { index } => std.sync.Shared.with_mutex(m.pmems[index]) { mut p => p.device.show() }
+    }
+}
+
+pub fn MemoryDevices.store(m: MemoryDevices, a: Agenda, slot: MemorySlot, reg: u64, size: u8, value: u64) needs { vmm.Ram, vmm.Irq, vmm.Disk, vmm.Reclaim, vmm.Slots, host.PipeSys } {
+    match slot {
+        .Balloon => std.sync.Shared.with_mutex(m.balloons[0]) { mut p =>
+            let event = p.device.store(reg, size, value)
+            p.model.handle(mut p.device, event)
+            a.post(p.device.line, turn_errand(p.device))
+        }
+        .Hotplug => std.sync.Shared.with_mutex(m.hotplugs[0]) { mut p =>
+            let event = p.device.store(reg, size, value)
+            p.model.handle(mut p.device, event)
+            a.post(p.device.line, turn_errand(p.device))
+        }
+        .Pmem { index } => std.sync.Shared.with_mutex(m.pmems[index]) { mut p =>
+            if p.device.store(reg, size, value) is .Notify { queue } { serve_pmem(mut p.device, p.model, queue) }
+            a.post(p.device.line, turn_errand(p.device))
+        }
+    }
+}
+
+/// Goes on where the device in `slot` left off.
+pub fn MemoryDevices.tend(m: MemoryDevices, a: Agenda, slot: MemorySlot) needs { vmm.Ram, vmm.Irq, vmm.Disk, vmm.Reclaim, vmm.Slots, host.PipeSys } {
+    match slot {
+        .Balloon => std.sync.Shared.with_mutex(m.balloons[0]) { mut p =>
+            for queue in p.device.unfinished() { p.model.handle(mut p.device, .Notify { queue }) }
+            a.post(p.device.line, turn_errand(p.device))
+        }
+        .Hotplug => std.sync.Shared.with_mutex(m.hotplugs[0]) { mut p =>
+            for queue in p.device.unfinished() { p.model.handle(mut p.device, .Notify { queue }) }
+            a.post(p.device.line, turn_errand(p.device))
+        }
+        .Pmem { index } => std.sync.Shared.with_mutex(m.pmems[index]) { mut p =>
+            for queue in p.device.unfinished() { serve_pmem(mut p.device, p.model, queue) }
+            a.post(p.device.line, turn_errand(p.device))
+        }
+    }
+}
+
+priv fn serve_pmem(mut d: vmm.virtio.Device, model: vmm.pmem.Pmem, queue: u64) needs { vmm.Ram, vmm.Irq, vmm.Disk } {
+    d.serve(queue) { mut q => try model.serve(mut q) }
+}
+
+pub fn Board.add_balloon(mut b: Board, options: vmm.balloon.Config, memory_mib: u64) fails { vmm.balloon.Error } {
+    let (device, model) = vmm.balloon.Balloon.new(options, memory_mib, b.next_line())?
+    b.memory.limit_mib += memory_mib
+    b.slots.push(.Memory { slot: .Balloon })
+    b.agenda.add_slot()
+    b.memory.balloons.push_linear(std.sync.Shared.new_mutex(BalloonPart { device, model }))
+}
+
+pub fn Board.add_hotplug(mut b: Board, options: vmm.hotplug.Config, at: u64) {
+    let (device, model) = vmm.hotplug.Hotplug.new(options, at, b.next_line())
+    b.memory.limit_mib += options.total_size_mib.to_u64()
+    b.slots.push(.Memory { slot: .Hotplug })
+    b.agenda.add_slot()
+    b.memory.hotplugs.push_linear(std.sync.Shared.new_mutex(Part { device, model }))
+}
+
+pub fn Board.add_pmem(mut b: Board, move model: vmm.pmem.Pmem) {
+    let device = model.device(b.next_line())
+    b.slots.push(.Memory { slot: .Pmem { index: b.memory.pmems.len() } })
+    b.agenda.add_slot()
+    b.memory.pmems.push_linear(std.sync.Shared.new_mutex(Part { device, model }))
+}
+
+// What the API asks for. Every call names the failure Firecracker reports.
+
+pub fn Board.balloon_config(b: Board) -> vmm.balloon.Config fails { vmm.balloon.Error } {
+    if b.memory.balloons.is_empty() { fail vmm.balloon.Error.NotFound }
+    std.sync.Shared.with_mutex(b.memory.balloons[0]) { mut p => p.model.config() }
+}
+
+/// Asks the guest to give up `amount_mib` of memory in all.
+pub fn Board.resize_balloon(b: Board, amount_mib: u32) needs { vmm.Irq } fails { vmm.balloon.Error } {
+    if b.memory.balloons.is_empty() { fail vmm.balloon.Error.NotFound }
+    std.sync.Shared.with_mutex(b.memory.balloons[0]) { mut p => p.model.resize(mut p.device, amount_mib, b.memory.limit_mib)? }
+}
+
+pub fn Board.balloon_stats(b: Board) -> vmm.balloon.Stats fails { vmm.balloon.Error } {
+    if b.memory.balloons.is_empty() { fail vmm.balloon.Error.NotFound }
+    std.sync.Shared.with_mutex(b.memory.balloons[0]) { mut p => p.model.statistics()? }
+}
+
+/// Call from the main thread, whose next `tick` then keeps the new time.
+pub fn Board.set_balloon_stats_interval(b: Board, seconds: u16) needs { vmm.Ram, vmm.Irq, host.PipeSys } fails { vmm.balloon.Error } {
+    if b.memory.balloons.is_empty() { fail vmm.balloon.Error.NotFound }
+    std.sync.Shared.with_mutex(b.memory.balloons[0]) { mut p =>
+        p.model.set_interval(mut p.device, seconds)?
+        p.due = std.perf.now_ns() + seconds.to_u64() * 1_000_000_000
+        b.agenda.post(p.device.line, turn_errand(p.device))
+    }
+}
+
+pub fn Board.start_hinting(b: Board, acknowledge_on_stop: bool) needs { vmm.Irq } fails { vmm.balloon.Error } {
+    if b.memory.balloons.is_empty() { fail vmm.balloon.Error.NotFound }
+    std.sync.Shared.with_mutex(b.memory.balloons[0]) { mut p => p.model.start_hinting(mut p.device, acknowledge_on_stop)? }
+}
+
+pub fn Board.stop_hinting(b: Board) needs { vmm.Irq } fails { vmm.balloon.Error } {
+    if b.memory.balloons.is_empty() { fail vmm.balloon.Error.NotFound }
+    std.sync.Shared.with_mutex(b.memory.balloons[0]) { mut p => p.model.stop_hinting(mut p.device)? }
+}
+
+pub fn Board.hinting_status(b: Board) -> vmm.balloon.HintingStatus fails { vmm.balloon.Error } {
+    if b.memory.balloons.is_empty() { fail vmm.balloon.Error.NotFound }
+    std.sync.Shared.with_mutex(b.memory.balloons[0]) { mut p => p.model.hinting_status()? }
+}
+
+/// Asks the guest to use `requested_mib` of its hotpluggable memory.
+pub fn Board.resize_memory(b: Board, requested_mib: u32) needs { vmm.Irq } fails { vmm.hotplug.Error } {
+    if b.memory.hotplugs.is_empty() { fail vmm.hotplug.Error.NotFound }
+    std.sync.Shared.with_mutex(b.memory.hotplugs[0]) { mut p => p.model.resize(mut p.device, requested_mib)? }
+}
+
+pub fn Board.memory_status(b: Board) -> vmm.hotplug.Status fails { vmm.hotplug.Error } {
+    if b.memory.hotplugs.is_empty() { fail vmm.hotplug.Error.NotFound }
+    std.sync.Shared.with_mutex(b.memory.hotplugs[0]) { mut p => p.model.status() }
+}
+
+/// Runs whatever is due and returns how many milliseconds until the next thing
+/// is, or -1 if nothing will be.
+pub fn Board.tick(b: Board) -> i32 needs { vmm.Ram, vmm.Irq, host.PipeSys } {
+    if b.memory.balloons.is_empty() { return -1 }
+    // A vCPU may be busy with the balloon. That is no reason to keep the API waiting.
+    let next = std.sync.Shared.try_with_mutex(b.memory.balloons[0]) { mut p =>
+        let period = p.model.interval().to_u64() * 1_000_000_000
+        if period == 0 { return -1 }
+        let now = std.perf.now_ns()
+        if now >= p.due {
+            p.model.refresh(mut p.device)
+            p.due = now + period
+            b.agenda.post(p.device.line, turn_errand(p.device))
+        }
+        ((p.due - now) / 1_000_000 + 1).to_i32()
+    }
+    next ?? BUSY_MS
+}
+
+/// How soon to try again when the balloon is busy.
+const BUSY_MS: i32 = 10

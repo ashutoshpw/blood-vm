@@ -1,0 +1,248 @@
+/// Taking snapshots of a paused VM and starting VMs from them.
+namespace bloodvm
+
+/// No state file is larger. It grows with the vCPUs and the hotplugged memory.
+const STATE_MAX: u64 = 64 << 20
+
+/// Which hypervisor a state file fits.
+priv fn platform() -> u32 {
+    if std.os.target() is .MacOs { return vmm.snapshot.HVF_ARM64 }
+    if std.os.host_cpu() is .X86_64 { vmm.snapshot.KVM_X86_64 } else { vmm.snapshot.KVM_ARM64 }
+}
+
+/// The version of the state files this program reads and writes.
+pub fn data_format() -> str { "v${vmm.snapshot.VERSION}.0.0" }
+
+/// Writes the state and memory of a paused VM. The VM can go on afterwards,
+/// whether or not this fails.
+pub fn create_snapshot(p: vmm.api.CreateSnapshot, c: vmm.config.Config, board: Board, crew: Crew) needs { DeviceHost, host.IoSys, host.RamSys, host.Hypervisor, std.sys.Fs, std.os.Libc } fails { vmm.api.Refused } {
+    // The EL2 state of a guest that may run guests isn't saved.
+    if crew.vm.nested { fail vmm.api.not_built("snapshots of a microVM started with --nested") }
+    let config = c.clone()
+    // They belong to the process, not to the VM.
+    config.logger = .None
+    config.metrics = .None
+    try {
+        // Telling the guest of lost connections writes to its memory and raises
+        // an interrupt, so the devices come first.
+        let devices = board.save_devices()
+        let (cpus, taken_at) = crew.save()?
+        let gic = host.Hypervisor.save_gic(crew.vm, cpus.len())?
+        let state = vmm.snapshot.State { config, memory: extents(crew.ram), cpus, gic, taken_at, serial: board.save_serial(), platform: board.save_platform(), devices }
+        write_state(p.snapshot_path, state.encode(platform()), p.sync_snapshot_files)?
+        write_memory(p, crew, state.memory_size())?
+        board.sync_files()?
+    } catch {
+        vmm.api.Refused { why, .. } => fail vmm.api.Refused { why: "Create snapshot error: $why" }
+        std.os.Errno { code } => fail vmm.api.Refused { why: "Create snapshot error: Cannot sync the drives: ${os_error(std.os.Errno { code })}" }
+        host.Error { op, code } => fail vmm.api.Refused { why: "Create snapshot error: Cannot save the microVM state: the hypervisor refused $op with $code" }
+    }
+}
+
+priv fn extents(m: host.Memory) -> Vec<vmm.snapshot.Extent> { [vmm.snapshot.Extent { guest: r.guest, size: r.size } for r in m.regions if r.size != 0] }
+
+/// A step of writing a file failed, in Firecracker's words.
+priv fn unwritten(what: str, step: str, e: std.os.Errno) -> vmm.api.Refused {
+    vmm.api.Refused { why: "Cannot perform $step on the $what backing file: ${os_error(e)}" }
+}
+
+priv fn write_state(path: str, data: [u8], sync: bool) needs { std.os.Libc, std.sys.Fs, host.IoSys, host.PipeSys } fails { vmm.api.Refused } {
+    let file = create_file(path, "snapshot", std.os.O_TRUNC)?
+    defer { let _ = host.PipeSys.close(file) }
+    if !host.write_all(file, data) { fail unwritten("snapshot", "flush", std.os.Errno { code: std.os.ENOSPC }) }
+    if sync { if (try host.IoSys.fsync(file)) is .Err(e) { fail unwritten("snapshot", "sync_all", e) } }
+}
+
+/// The guest may be running from this very file, so it must not shrink on the
+/// way. A `Diff` over an older snapshot updates it in place.
+priv fn write_memory(p: vmm.api.CreateSnapshot, crew: Crew, size: u64) needs { std.os.Libc, host.IoSys, host.RamSys, host.PipeSys, host.Hypervisor } fails { vmm.api.Refused, host.Error } {
+    let (file, empty) = memory_file(p.mem_file_path, size)?
+    defer { let _ = host.PipeSys.close(file) }
+    try {
+        crew.ram.save(crew.vm, file, host.Saving { changed_only: p.snapshot_type == .Diff, sync: p.sync_snapshot_files, empty })?
+    } catch {
+        std.os.Errno { code } => fail unwritten("memory", "flush", std.os.Errno { code })
+        e => fail e
+    }
+}
+
+/// Opens the file at `path` for `size` bytes of guest memory, and tells whether
+/// it is one hole. An older one of that size keeps its contents.
+priv fn memory_file(path: str, size: u64) -> (i32, bool) needs { std.os.Libc, host.IoSys, host.PipeSys } fails { vmm.api.Refused } {
+    let file = create_file(path, "memory", 0)?
+    let step = "get_metadata"
+    try {
+        let empty = host.file_size(file)? != size
+        if empty {
+            step = "truncate"
+            host.resize(file, 0)?
+            step = "set_length"
+            host.resize(file, size)?
+        }
+        (file, empty)
+    } catch {
+        std.os.Errno { code } => {
+            let _ = host.PipeSys.close(file)
+            fail unwritten("memory", step, std.os.Errno { code })
+        }
+    }
+}
+
+pub fn create_file(path: str, what: str, more: i32) -> i32 needs { std.os.Libc } fails { vmm.api.Refused } {
+    match move (try std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | more, 0o666)) {
+        .Ok(fd) => std.os.into_raw(move fd)
+        .Err(e) => fail unwritten(what, "open", e)
+    }
+}
+
+/// Builds the VM a snapshot describes and runs it to its end. Guest memory is
+/// mapped, not read, so the time it takes doesn't depend on the memory's size.
+pub fn run_snapshot(mut control: Control, p: vmm.api.LoadSnapshot, filters: host.seccomp.Filters) -> Stop needs { Host } fails { BootError, vmm.BadAddress, vmm.api.Refused, host.Error, std.sys.IoError, std.os.Errno, vmm.config.NetworkError, host.TapOpenError } {
+    let x86 = std.os.host_cpu() is .X86_64
+    if !(p.huge_pages is .Snapshot | .None) { fail vmm.api.not_built("restoring onto huge pages") }
+    if p.clock_realtime && !x86 { fail vmm.api.Refused { why: "Failed to build microVM from snapshot: clock_realtime is not supported on aarch64." } }
+    let state = read_state(p.snapshot_path)?
+    let c = state.config.clone()
+    c.redirect(p)?
+    let track_dirty = p.track_dirty_pages || p.enable_diff_snapshots
+    c.machine.track_dirty_pages = track_dirty
+    if p.huge_pages is .None { c.machine.huge_pages = .None }
+    if c.machine.huge_pages is .Huge2M { fail vmm.api.not_built("restoring onto huge pages") }
+
+    let ram = map_ram(c.machine.mem_size_mib << 20, .None, track_dirty)?
+    let extras = Extras.new(track_dirty)
+    defer { extras.unmap(); ram.unmap() }
+    let board = Board.new(host_places(), control.meters, control.console, control.boot_timer)?
+    defer board.release()
+    defer board.close_files()
+    let ran = false
+    let _ = board.attach(c, mut extras)?
+    defer { if !ran && c.vsock is .Some(v) { let _ = try std.sys.Fs.remove(v.uds_path) } }
+    let blank = extras.with(ram)
+    if extents(blank) != state.memory { fail misfit() }
+    // KVM logs changes by small pages, and a client may insist on those.
+    let huge = !track_dirty && !(p.huge_pages is .None)
+    let (file, ahead) = fill_memory(blank, state.memory_size(), p, huge)?
+    defer { if file >= 0 { let _ = host.PipeSys.close(file) } }
+    let memory = blank.restored(file)
+
+    let cpus = state.cpus.len()
+    let vm = host.Hypervisor.create_vm(host.VmConfig { blank: std.mem.replace(mut control.blank, .None), ram, cpus, track_dirty })?
+    defer host.Hypervisor.close_vm(vm)
+    extras.show(vm)?
+    board.connect_doorbells(vm)?
+    let panel = host.Panel.open(vm, board.places, board.slots.len())?
+    defer panel.close()
+    let generation = std.sys.Random.bytes(vmm.generation.ID_SIZE)?
+    provide { vmm.Ram.Mapped(memory), vmm.Irq.Vm(vm, panel), vmm.Disk.Files(memory), vmm.Random.Host(memory), vmm.Tap.Host(memory), vmm.Streams.Sockets(memory), vmm.Clock.Monotonic, vmm.Reclaim.Pages(memory), vmm.Slots.Vm(vm, memory) } {
+        let crew = Crew.assemble(vm, panel, memory, cpus, board, filters.vcpu)?
+        defer crew.dismiss()
+        // KVM on arm64 takes a GIC's state only while no vCPU is busy.
+        if !x86 { host.Hypervisor.restore_gic(vm, cpus, state.gic)? }
+        for i in 0..cpus { if !state.cpus[i].off { let _ = board.power_on(i) } }
+        // The vCPUs load their registers while this thread does the rest.
+        crew.load(state.cpus.clone(), state.taken_at, p.clock_realtime)?
+        if x86 {
+            // Interrupts wait in the vCPUs' local APICs. One raised before those
+            // have their state would be lost, so here the vCPUs come first.
+            crew.loaded()?
+            host.Hypervisor.restore_gic(vm, cpus, state.gic)?
+            if vmm.x86.CpuState.vendor(state.cpus[0].registers) != vm.vendor { control.warn("Host CPU vendor ID differs from the snapshotted one") }
+        }
+        if !ahead.is_empty() { crew.copy_ahead(move ahead)? }
+        if c.mmds is .Some(service) { control.mmds.configure(service, control.journal.format.id) }
+        if (try board.restore(state, mut control.mmds)) is .Err(_) { fail misfit() }
+        if x86 {
+            vmm.generation.renew(generation, vmm.x86.SYSTEM_END, board.next_line())?
+        } else {
+            vmm.generation.renew(generation, vmm.generation.SYSTEM_END, vmm.layout.VMGENID_IRQ)?
+        }
+        control.terminal = host.hand_over_terminal()
+        filters.vmm.install()?
+        if !x86 { crew.loaded()? }
+        if p.resume_vm { crew.resume()? }
+        ran = true
+        control.loaded(c.clone(), p.resume_vm)
+        attend(mut control, board, crew)?
+    }
+}
+
+priv fn read_state(path: str) -> vmm.snapshot.State needs { std.sys.Fs, std.os.Libc } fails { vmm.api.Refused } {
+    let why = try {
+        let file = std.os.open(path, std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move file)
+        let size = (try std.sys.Fs.size(file)).ok() ?? 0
+        let data = std.bytes.Bytes.new()
+        if size <= STATE_MAX { let _ = try std.sys.Fs.read_at(file, 0, size, mut data) }
+        return vmm.snapshot.decode(data.view_of(), platform())?
+    } catch {
+        std.os.Errno { code } => "Failed to open snapshot file: ${os_error(std.os.Errno { code })}"
+        vmm.snapshot.Bad.NotASnapshot => "Failed to load snapshot state from file: it is not a BloodVM snapshot"
+        vmm.snapshot.Bad.Version { found } => "Failed to load snapshot state from file: Invalid data version: $found.0.0"
+        vmm.snapshot.Bad.Platform { .. } => "Failed to load snapshot state from file: it was taken on another platform"
+        vmm.snapshot.Bad.Checksum => "Failed to load snapshot state from file: CRC validation failed"
+        vmm.snapshot.Bad.Contents => "Failed to load snapshot state from file: its parts contradict each other"
+    }
+    fail vmm.api.Refused { why: "Failed to get snapshot state from file: $why" }
+}
+
+/// Puts the saved contents behind memory nothing has touched yet. Returns the open
+/// memory file, if there is one, or -1, and what is left for `Crew.copy_ahead`.
+priv fn fill_memory(memory: host.Memory, size: u64, p: vmm.api.LoadSnapshot, huge: bool) -> (i32, Vec<(u64, u64)>) needs { Host } fails { vmm.api.Refused, vmm.BadAddress } {
+    let from = p.backend()
+    match from.backend_type {
+        .File => return map_memory(memory, size, from.backend_path, huge, read_working_set(p, size))?
+        .Uffd => try { host.Hypervisor.serve_faults(memory, from.backend_path)? } catch {
+            host.Error { code, .. } => fail vmm.api.Refused { why: "Failed to load guest memory: Error creating guest memory from uffd: ${os_error(std.os.Errno { code: code.to_i32() })}" }
+            e => fail e
+        }
+        .SharedMemfd => fail vmm.api.not_built("the SharedMemfd memory backend")
+    }
+    (-1, [])
+}
+
+/// Touching a mapped page past the end of its file kills the process, so the
+/// size must match first.
+priv fn map_memory(memory: host.Memory, size: u64, path: str, huge: bool, list: Option<vmm.working_set.WorkingSet>) -> (i32, Vec<(u64, u64)>) needs { std.os.Libc, host.RamSys, host.IoSys, host.PipeSys } fails { vmm.api.Refused } {
+    let why = try {
+        let file = std.os.open(path, std.os.O_RDONLY, 0)?
+        let blocks = try file.fstat()
+        let fd = std.os.into_raw(move file)
+        let kept = false
+        defer { if !kept { let _ = host.PipeSys.close(fd) } }
+        if host.file_size(fd)? == size {
+            let empty = memory.map_file(fd, std.sys.stat_blocks(blocks?).to_u64() * 512 < size, huge)?
+            let ahead = if list is .Some(set) { memory.prepare(fd, set, empty, huge)? } else { [] }
+            kept = true
+            return (fd, move ahead)
+        }
+        "Failed to restore guest memory: the file doesn't have the guest's size"
+    } catch {
+        std.os.Errno { code } => "Failed to load guest memory: ${os_error(std.os.Errno { code })}"
+    }
+    fail vmm.api.Refused { why: "Failed to load guest memory: Error creating guest memory from file: $why" }
+}
+
+/// Points devices at other host resources than the snapshot names.
+priv fn vmm.config.Config.redirect(mut c: vmm.config.Config, p: vmm.api.LoadSnapshot) fails { vmm.api.Refused } {
+    for o in p.network_overrides {
+        let .Some(i) = c.network.find_index { n => n.iface_id == o.iface_id } else { fail unknown("Network") }
+        c.network[i].host_dev_name = o.host_dev_name.clone()
+    }
+    for o in p.drive_overrides {
+        let .Some(i) = c.drives.find_index { d => d.drive_id == o.drive_id } else { fail unknown("Block") }
+        c.drives[i].path_on_host = .Some(o.path_on_host.clone())
+    }
+    for o in p.pmem_overrides {
+        let .Some(i) = c.pmem.find_index { d => d.id == o.id } else { fail unknown("Pmem") }
+        c.pmem[i].path_on_host = o.path_on_host.clone()
+    }
+    if p.vsock_override is .Some(o) {
+        let vsock = c.vsock
+        let .Some(v) = vsock else { fail unknown("Vsock") }
+        c.vsock = .Some(vmm.api.Vsock { uds_path: o.uds_path.clone(), ..v.clone() })
+    }
+}
+
+priv fn misfit() -> vmm.api.Refused { vmm.api.Refused { why: "Failed to build microVM from snapshot: the saved devices don't fit the configuration" } }
+priv fn unknown(kind: str) -> vmm.api.Refused { vmm.api.Refused { why: "Failed to get snapshot state from file: Unknown $kind Device." } }

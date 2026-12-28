@@ -1,0 +1,81 @@
+/// What devices need from the main thread between the guest's own requests.
+///
+/// A device posts an `Errand` under its lock after each request it serves. The
+/// main thread waits for all of them at once and calls `Board.tend`.
+namespace bloodvm
+
+@derive(Copy, Eq)
+pub struct Errand {
+    /// Serve the device again at this time.
+    pub at: u64 = std.u64.MAX
+    /// Serve the device once one of these descriptors is readable. `poll`
+    /// ignores negative ones.
+    pub fds: [i32; 2] = [-1; 2]
+}
+
+/// Asks for another turn if `d` was left with work to do.
+pub fn turn_errand(d: vmm.virtio.Device) -> Errand { if d.is_unfinished() { Errand { at: 0 } } else { Errand {} } }
+
+pub linear struct Agenda {
+    /// The interrupt line of virtio slot 0.
+    first_line: u32
+    /// One errand per virtio slot.
+    errands: std.sync.Shared<std.sync.Mutex<Vec<Errand>>>
+    /// Readable when the main thread must look at the errands again.
+    pub bell: host.Pipe
+}
+
+/// The agenda keeps its pipe as long as the process lives.
+pub fn Agenda.new(first_line: u32) -> Agenda needs { host.PipeSys } fails { std.os.Errno } {
+    let bell = host.Pipe.new()?
+    // A full pipe has already rung, so a device must never wait to ring it.
+    let _ = host.PipeSys.fcntl(bell.into, std.os.F_SETFL, std.os.O_NONBLOCK)?
+    let none: Vec<Errand> = []
+    Agenda { first_line, errands: std.sync.Shared.new_mutex(move none), bell }
+}
+
+pub fn Agenda.share(a: Agenda) -> Agenda { Agenda { first_line: a.first_line, errands: a.errands.share(), bell: a.bell } }
+
+pub fn Agenda.release(move a: Agenda) {
+    let Agenda { errands, .. } = move a
+    std.sync.Shared.release_mutex(move errands)
+}
+
+pub fn Agenda.errands(a: Agenda) -> Vec<Errand> { std.sync.Shared.with_mutex(a.errands) { mut all => all.clone() } }
+
+pub fn Agenda.add_slot(a: Agenda) { std.sync.Shared.with_mutex(a.errands) { mut all => all.push(Errand {}) } }
+
+/// Replaces the errand of the device on interrupt `line`.
+pub fn Agenda.post(a: Agenda, line: u32, next: Errand) needs { host.PipeSys } {
+    let slot = (line - a.first_line).to_u64()
+    let old = std.sync.Shared.with_mutex(a.errands) { mut all =>
+        let was = all[slot]
+        all[slot] = next
+        was
+    }
+    // Waking early is harmless, so only a new wish rings.
+    if next.at < old.at || next.fds != old.fds { a.ring() }
+}
+
+/// Makes the main thread look at everything again.
+pub fn Agenda.ring(a: Agenda) needs { host.PipeSys } { let _ = try host.PipeSys.write(a.bell.into, [1]) }
+
+/// Silences the bell once it was seen to ring.
+pub fn Agenda.hush(a: Agenda) needs { host.PipeSys } {
+    let rings: [u8; 64] = [0; 64]
+    let _ = try host.PipeSys.read(a.bell.out, mut rings)
+}
+
+/// Milliseconds until the first errand is due, as `poll` takes them.
+pub fn wait_time(errands: [Errand]) -> i32 {
+    let first = std.u64.MAX
+    for e in errands { first = std.num.min(first, e.at) }
+    if first == std.u64.MAX { return -1 }
+    let now = std.perf.now_ns()
+    if first <= now { return 0 }
+    // Rounded up, or the last wait would spin.
+    std.num.min((first - now) / 1_000_000 + 1, 60_000).to_i32()
+}
+
+/// The shorter of two `poll` timeouts, where a negative one never ends.
+pub fn sooner(a: i32, b: i32) -> i32 { if a < 0 { b } else if b < 0 { a } else { std.num.min(a, b) } }

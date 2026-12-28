@@ -1,0 +1,87 @@
+/// The command line, in Firecracker's spelling.
+namespace bloodvm
+
+@derive(cli.Command)
+@cli.Command(name: "bloodvm", about: "Runs a microVM.")
+pub struct Options {
+    /// Path to unix domain socket used by the API
+    pub api_sock: str = "/run/firecracker.socket"
+    /// MicroVM unique identifier
+    pub id: str = "anonymous-instance"
+    /// Path to a file that contains the microVM configuration in JSON format
+    pub config_file: Option<str>
+    /// Run without an API socket. Needs --config-file
+    pub no_api: bool
+    /// Http API request payload max size, in bytes
+    pub http_api_max_payload_size: u64 = 51200
+    /// Path to a fifo or a file used for configuring the logger on startup
+    pub log_path: Option<str>
+    /// Set the logger level
+    pub level: Option<str>
+    /// Set the logger module filter
+    pub module: Option<str>
+    /// Whether or not to output the level in the logs
+    pub show_level: bool
+    /// Whether or not to include the source file of the log's origin
+    pub show_log_origin: bool
+    /// Path to a fifo or a file used for configuring the metrics on startup
+    pub metrics_path: Option<str>
+    /// Log the time from InstanceStart until the guest reports that it is up
+    pub boot_timer: bool
+    /// Print the binary version number
+    pub version: bool
+    /// Print the supported data format version
+    pub snapshot_version: bool
+    /// Print the data format version of the provided snapshot state file
+    pub describe_snapshot: Option<str>
+    /// Path to a file that contains metadata in JSON format to add to the mmds
+    pub metadata: Option<str>
+    /// Mmds data store limit, in bytes
+    pub mmds_size_limit: Option<u64>
+    /// Enables PCIe support
+    pub enable_pci: bool
+    /// Path to a custom seccomp filter. For advanced users
+    @cli.Command(conflicts: "no_seccomp") pub seccomp_filter: Option<str>
+    /// Run without seccomp filtering. Not recommended
+    pub no_seccomp: bool
+    /// Process start time (monotonic clock, microseconds)
+    pub start_time_us: Option<u64>
+    /// Process start CPU time (microseconds)
+    pub start_time_cpu_us: Option<u64>
+    /// Parent process CPU time (microseconds)
+    pub parent_cpu_time_us: Option<u64>
+    /// Let the guest run its own hypervisor (macOS only)
+    pub nested: bool
+}
+
+/// The filters `o` asks for: none, the built-in ones, or the user's.
+pub fn Options.filters(o: Options) -> host.seccomp.Filters needs { std.sys.Fs, host.seccomp.SeccompSys, host.RamSys } fails { BootError, std.os.Errno, std.sys.IoError } {
+    if o.no_seccomp || !(std.os.target() is .Linux) { return host.seccomp.Filters {} }
+    let programs = try {
+        match o.seccomp_filter {
+            .Some(path) => vmm.seccomp.read_programs(std.sys.Fs.read_text(path)?)?
+            .None => vmm.seccomp.default_programs(if std.os.host_cpu() is .X86_64 { .X86_64 } else { .Aarch64 })?
+        }
+    } catch {
+        std.Malformed { .. } | std.json.Bad { .. } => fail BootError.BadConfig { why: "the system call filter wasn't written by seccompiler" }
+        vmm.seccomp.ProgramsError.Unknown { category } => fail BootError.BadConfig { why: "the system call filter has an unknown thread category, $category" }
+        vmm.seccomp.ProgramsError.Missing { category } => fail BootError.BadConfig { why: "the system call filter has no category $category" }
+        vmm.seccomp.ProgramsError.TooLong { category } => fail BootError.BadConfig { why: "the system call filter for $category is too long for the kernel" }
+        // The unit tests compile them.
+        vmm.seccomp.Error.UnknownSyscall { .. } | vmm.seccomp.Error.BadCondition { .. } | vmm.seccomp.Error.TooLong { .. } => {
+            fail BootError.BadConfig { why: "the built-in system call filters are broken" }
+        }
+        _ => ?
+    }
+    host.seccomp.Filters.load(programs)?
+}
+
+/// Refuses what can't work, including Firecracker options without a BloodVM
+/// counterpart yet: none is ignored silently.
+pub fn Options.check(o: Options) fails { vmm.api.Refused } {
+    if o.no_api && o.config_file is .None { fail vmm.api.Refused { why: "Argument 'config-file' required, but not found." } }
+    let valid = o.id.len() > 0 && o.id.len() <= 64
+    for c in o.id.chars() { if c != '-' && !std.text.is_alphanumeric(c) { valid = false } }
+    if !valid { fail vmm.api.Refused { why: "Invalid instance ID: 1 to 64 alphanumeric characters or hyphens" } }
+    if o.enable_pci { fail vmm.api.not_built("--enable-pci") }
+}

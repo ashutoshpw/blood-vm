@@ -1,0 +1,42 @@
+/// The devices every machine has besides the serial console: the clock and the
+/// power button.
+namespace bloodvm
+
+@derive(std.Json)
+pub struct Platform {
+    rtc: vmm.rtc.Rtc
+    gpio: vmm.gpio.Gpio
+}
+
+pub fn Platform.new() -> Platform {
+    Platform { rtc: vmm.rtc.Rtc.new(), gpio: vmm.gpio.Gpio.new() }
+}
+
+/// Whether `at` belongs to one of these devices or the boot timer.
+pub fn Platform.has(places: vmm.Places, at: u64) -> bool { at >= places.boot_timer && at < places.virtio }
+
+pub fn Platform.load(mut p: Platform, at: u64, size: u8) -> u64 needs { vmm.Irq, std.sys.Clock } {
+    let reg = at % vmm.layout.MMIO_SLOT
+    match at - reg {
+        page if page == vmm.layout.RTC => p.rtc.load(reg, size, unix_seconds())
+        page if page == vmm.layout.GPIO => p.gpio.load(reg, size, vmm.layout.GPIO_IRQ)
+        _ => 0
+    }
+}
+
+pub fn Platform.store(mut p: Platform, at: u64, size: u8, value: u64) needs { vmm.Irq, std.sys.Clock } {
+    let reg = at % vmm.layout.MMIO_SLOT
+    match at - reg {
+        page if page == vmm.layout.RTC => p.rtc.store(reg, size, value, unix_seconds())
+        page if page == vmm.layout.GPIO => p.gpio.store(reg, size, value, vmm.layout.GPIO_IRQ)
+        _ => {}
+    }
+}
+
+priv fn unix_seconds() -> u64 needs { std.sys.Clock } { (std.num.max(std.time.wall_ns(), 0) / 1_000_000_000).to_u64() }
+
+/// Presses the power button. This is what `SendCtrlAltDel` means on arm64.
+pub fn Board.press_power(b: Board) needs { vmm.Irq } fails { vmm.gpio.NoButton } {
+    std.sync.Shared.with_mutex(b.platform) { mut p => p.gpio.press_power(vmm.layout.GPIO_IRQ)? }
+    b.meters.add(vmm.metrics.GPIO_IRQS, 1)
+}

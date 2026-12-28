@@ -1,0 +1,134 @@
+namespace bloodvm
+
+// Firecracker's exit codes.
+const EXIT_FAILED: u8 = 1
+const EXIT_BAD_CONFIG: u8 = 152
+const EXIT_BAD_ARGUMENTS: u8 = 153
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Random, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    // Writing to a client that has gone must fail, not end the monitor.
+    std.sys.Process.ignore_sigpipe()
+    provide { host.RamSys, host.IoSys, host.PipeSys, host.TerminalSys, host.ClockSys, host.TapSys, host.StreamSys, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, host.seccomp.SeccompSys } {
+        if std.os.target() is .Linux {
+            if std.os.host_cpu() is .X86_64 {
+                provide { host.kvm.KvmSys, host.kvm.ArchSys, host.Hypervisor.KvmX86 } { app() }
+            } else {
+                provide { host.kvm.KvmSys, host.Hypervisor.Kvm } { app() }
+            }
+        } else {
+            provide { host.hvf.HvfSys, host.Hypervisor.Hvf } { app() }
+        }
+    }
+}
+
+priv fn app() -> u8 needs { Host, std.sys.Env } {
+    let o = try { cli.parse<Options>(std.os.args())? } catch {
+        u => return if cli.report(move u) == 0 { 0 } else { EXIT_BAD_ARGUMENTS }
+    }
+    if o.version {
+        let _ = try std.sys.Stdio.write_out("BloodVM v$VERSION (Firecracker API v$API_VERSION)\n\n")
+        return 0
+    }
+    if o.snapshot_version {
+        let _ = try std.sys.Stdio.write_out("${data_format()}\n")
+        return 0
+    }
+    if o.describe_snapshot is .Some(path) { return describe_snapshot(path) }
+    if (try o.check()) is .Err(e) { return refuse(e.why, EXIT_BAD_ARGUMENTS) }
+    if o.level is .Some(name) && vmm.log.Level.read(name) is .None { return refuse("Invalid LevelFilter: $name", EXIT_BAD_CONFIG) }
+    let filters = try { o.filters()? } catch {
+        BootError.BadConfig { why } => return refuse(why, EXIT_FAILED)
+        std.sys.IoError { path, kind, .. } => return refuse("$path: ${kind.message()}", EXIT_FAILED)
+        std.os.Errno { code } => return refuse("the host refused the system call filter with errno $code", EXIT_FAILED)
+    }
+    let control = try { Control.new(o)? } catch { vmm.api.Refused { why, .. } => return refuse(why, EXIT_FAILED) }
+    defer control.close()
+    let code = serve(mut control, filters, o)
+    if control.terminal is .Some(t) { t.restore() }
+    control.log(if code == 0 { "BloodVM exiting successfully. exit_code=0" } else { "BloodVM exiting with error. exit_code=$code" })
+    code
+}
+
+/// Brings up one microVM, from the file or through the API, and runs it.
+priv fn serve(mut c: Control, filters: host.seccomp.Filters, o: Options) -> u8 needs { Host } {
+    if o.config_file is .Some(path) {
+        c.from_file = true
+        try { c.load(std.sys.Fs.read_text(path)?)? } catch {
+            vmm.api.Refused { why, .. } => return refuse(why, EXIT_FAILED)
+            std.Malformed { .. } => return refuse("the configuration isn't UTF-8", EXIT_FAILED)
+            std.sys.IoError { path, kind, .. } => return refuse("$path: ${kind.message()}", EXIT_FAILED)
+        }
+    }
+    if !c.from_file { c.blank = host.Hypervisor.create_blank() }
+    loop {
+        // Without a client waiting, this builds the VM ahead of the start.
+        if !c.is_wanted() {
+            if (try c.await_start(false)) is .Err(e) { return refuse("the host refused to wait: ${os_error(e)}", EXIT_FAILED) }
+        }
+        try {
+            let .Some(stop) = start(mut c, filters, o.nested)? else { continue }
+            c.log("Vmm is stopping.")
+            c.flush_metrics()
+            return if stop is .Failed { .. } { EXIT_FAILED } else { 0 }
+        } catch {
+            vmm.api.Refused { why, .. } => {
+                if c.from_file { return refuse(why, EXIT_FAILED) }
+                c.start_failed(why)
+                // The client learns why, but like Firecracker this process is spent.
+                if c.loading is .Some(_) { return refuse(why, EXIT_FAILED) }
+                // The start tries again and reports what is wrong.
+                c.hopeless = true
+            }
+        }
+    }
+}
+
+/// Runs the microVM, or returns `.None` if its configuration changed before it
+/// started. Says in words why it couldn't.
+priv fn start(mut c: Control, filters: host.seccomp.Filters, nested: bool) -> Option<Stop> needs { Host } fails { vmm.api.Refused } {
+    let snapshot = c.loading.clone()
+    let why = try {
+        return match snapshot {
+            .Some(load) => .Some(run_snapshot(mut c, load, filters)?)
+            .None => run_vm(mut c, filters, nested)?
+        }
+    } catch {
+        vmm.api.Refused { status, why } => fail vmm.api.Refused { status, why }
+        std.sys.IoError { path, kind, .. } => "$path: ${kind.message()}"
+        std.os.Errno { code } if code == std.os.ENOMEM && c.config.machine.huge_pages == .Huge2M => "the host has too few free huge pages for the guest's memory"
+        std.os.Errno { code } => "the host refused with errno $code"
+        host.Error { op, code } => "the hypervisor refused $op with $code"
+        vmm.BadAddress { at, len } => "guest memory has no $len bytes at $at"
+        vmm.image.Error.NotAnImage => "System configuration error: Cannot load kernel due to invalid memory configuration or invalid kernel image: Kernel Loader: failed to load PE kernel image: PE Kernel Loader: invalid Image magic number"
+        vmm.image.Error.TooLarge { need, have } => "the kernel needs $need bytes of memory, the guest has $have"
+        BootError.BadConfig { why } => why
+        vmm.config.NetworkError.BadMac { mac } => "$mac is not a MAC address"
+        vmm.config.NetworkError.MacInUse { mac } => "The MAC address is already in use: $mac"
+        vmm.config.NetworkError.BadMtu { mtu } => "the MTU $mtu is not 68 to 65535"
+        vmm.config.DriveError.SecondRoot => "A root block device already exists!"
+        host.TapOpenError.Unsupported => "network interfaces need a Linux host"
+        host.TapOpenError.BadName { name } => "$name is too long for an interface name"
+        host.TapOpenError.Refused { name, errno } => "the host refused tap interface $name with errno $errno"
+    }
+    fail vmm.api.Refused { why: if snapshot is .Some(_) { "Failed to build microVM from snapshot: $why" } else { why } }
+}
+
+/// Prints which data format the state file at `path` has.
+priv fn describe_snapshot(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    try {
+        let file = std.os.open(path, std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move file)
+        let header = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(file, 0, vmm.snapshot.HEADER_SIZE, mut header)?
+        std.sys.Stdio.write_out("v${vmm.snapshot.version_of(header.view_of())?}.0.0\n")?
+        0
+    } catch {
+        std.os.Errno { code } => refuse("Unable to open snapshot state file: ${os_error(std.os.Errno { code })}", EXIT_FAILED)
+        _ => refuse("Invalid data format version of snapshot file: it is not a BloodVM snapshot", EXIT_FAILED)
+    }
+}
+
+priv fn refuse(why: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Error: $why")
+    code
+}

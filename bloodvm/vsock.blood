@@ -1,0 +1,29 @@
+/// The vsock device's place on the board. vCPU threads reach it by ringing a
+/// queue, the main thread when a host socket changes.
+namespace bloodvm
+
+pub fn Board.add_vsock(mut b: Board, move model: vmm.vsock.Vsock) {
+    let device = model.device(b.next_line())
+    b.slots.push(.Vsock { index: b.vsocks.len() })
+    b.agenda.add_slot()
+    b.vsocks.push_linear(std.sync.Shared.new_mutex(Part { device, model }))
+}
+
+/// The descriptor that turns readable when `Board.serve_vsock` has work, or a
+/// negative one for `poll` to ignore.
+pub fn Board.vsock_fd(b: Board) -> i32 {
+    if b.vsocks.is_empty() { return -1 }
+    std.sync.Shared.with_mutex(b.vsocks[0]) { mut p => p.model.hub.queue.to_i32() }
+}
+
+pub fn Board.serve_vsock(b: Board) needs { vmm.Ram, vmm.Irq, vmm.Streams, host.PipeSys } {
+    std.sync.Shared.with_mutex(b.vsocks[0]) { mut p =>
+        p.model.on_host(mut p.device, std.perf.now_ns())
+        b.agenda.post(p.device.line, turn_errand(p.device))
+    }
+}
+
+priv fn store_vsock(mut p: Part<vmm.vsock.Vsock>, reg: u64, size: u8, value: u64) needs { vmm.Ram, vmm.Irq, vmm.Streams } {
+    let event = p.device.store(reg, size, value)
+    p.model.on_store(mut p.device, event, std.perf.now_ns())
+}

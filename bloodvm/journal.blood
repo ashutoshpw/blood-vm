@@ -1,0 +1,96 @@
+/// The log and the metrics file. Only the main thread writes them.
+namespace bloodvm
+
+pub struct Journal {
+    pub format: vmm.log.Format
+    limit: vmm.log.Level = .Info
+    log: i32 = 1
+    /// The metrics file, or -1.
+    metrics: i32 = -1
+    /// What every metrics line starts with, after its time.
+    head: str = ""
+    /// The numbers of the last line.
+    last: Vec<u64>
+    /// When the next line is due, by the monotonic clock.
+    due: u64 = 0
+}
+
+const METRICS_PERIOD_NS: u64 = 60_000_000_000
+
+pub bundle JournalHost = { host.PipeSys, std.os.Libc, std.sys.Clock }
+
+pub fn Journal.new(id: str, meters: vmm.metrics.Meters) -> Journal needs { std.sys.Clock } {
+    // musl reads the time zone's file once, which the system call filters forbid.
+    let _ = try std.time.local(std.sys.Clock.wall())
+    Journal { format: vmm.log.Format { id: id.clone() }, last: meters.read() }
+}
+
+/// Follows `PUT /logger`. The level returns to Info if it isn't given.
+pub fn Journal.set_logger(mut j: Journal, to: vmm.config.Logger) needs { JournalHost } fails { vmm.api.Refused } {
+    if to.module is .Some(_) { fail vmm.api.not_built("the logger's module filter") }
+    let limit = vmm.log.Level.read(to.level ?? "info") ?? fail vmm.api.Refused { why: "Invalid LevelFilter" }
+    if to.log_path is .Some(path) {
+        let fd = open_for(path, "Logger error: Failed to open target file: ")?
+        if j.log != 1 { let _ = host.PipeSys.close(j.log) }
+        j.log = fd
+    }
+    j.limit = limit
+    j.format.show_level = to.show_level ?? j.format.show_level
+    j.format.show_origin = to.show_log_origin ?? j.format.show_origin
+}
+
+/// Follows `PUT /metrics`, which works once.
+pub fn Journal.set_metrics(mut j: Journal, to: vmm.config.Metrics) needs { JournalHost } fails { vmm.api.Refused } {
+    let prefix = "Metrics error: Cannot initialize the metrics system due to bad user input: "
+    let fd = open_for(to.metrics_path, prefix)?
+    if j.metrics >= 0 {
+        let _ = host.PipeSys.close(fd)
+        fail vmm.api.Refused { why: "${prefix}Reinitialization of metrics not allowed." }
+    }
+    j.metrics = fd
+    j.due = std.perf.now_ns() + METRICS_PERIOD_NS
+    if to.emit_id { j.head.push(",\"id\":${std.json.encode(j.format.id)}") }
+    if to.properties is .Some(p) { j.head.push(",\"properties\":${std.json.encode(p)}") }
+}
+
+/// Logs `message` if its level is wanted. Returns false if the line was lost.
+pub fn Journal.write(j: Journal, level: vmm.log.Level, origin: str, message: str) -> bool needs { JournalHost } {
+    if !level.passes(j.limit) { return true }
+    let now = std.sys.Clock.wall()
+    let at = match try std.time.local(now) { .Ok(t) => t, .Err(_) => std.time.at_offset(now, 0) }
+    host.write_all(j.log, std.bytes.of_str(j.format.line(at, level, origin, message)))
+}
+
+/// Writes one line of metrics, if anyone wants them.
+pub fn Journal.flush(mut j: Journal, meters: vmm.metrics.Meters, c: vmm.config.Config) needs { JournalHost } {
+    if j.metrics < 0 { return }
+    j.due = std.perf.now_ns() + METRICS_PERIOD_NS
+    let now = meters.read()
+    let drives: Vec<str> = []
+    for d in c.drives { drives.push(d.drive_id.clone()) }
+    let nets: Vec<str> = []
+    for n in c.network { nets.push(n.iface_id.clone()) }
+    let ms = std.sys.Clock.wall().ns / 1_000_000
+    let line = vmm.metrics.line(now, j.last, drives, nets, "\"utc_timestamp_ms\":$ms${j.head}")
+    if !host.write_all(j.metrics, std.bytes.of_str(line)) { meters.add(vmm.metrics.slot("logger.metrics_fails"), 1) }
+    j.last = now
+}
+
+/// Milliseconds until metrics are due, or -1 if nobody wants them.
+pub fn Journal.wait_ms(j: Journal) -> i32 {
+    if j.metrics < 0 { return -1 }
+    let now = std.perf.now_ns()
+    if now >= j.due { 0 } else { ((j.due - now) / 1_000_000 + 1).to_i32() }
+}
+
+pub fn Journal.is_due(j: Journal) -> bool { j.metrics >= 0 && std.perf.now_ns() >= j.due }
+
+priv fn open_for(path: str, prefix: str) -> i32 needs { std.os.Libc } fails { vmm.api.Refused } {
+    match try host.open_output(path) {
+        .Ok(fd) => fd
+        .Err(e) => fail vmm.api.Refused { why: "$prefix${os_error(e)}" }
+    }
+}
+
+/// An operating system error the way Rust prints it.
+pub fn os_error(e: std.os.Errno) -> str { "${e.message()} (os error ${e.code})" }

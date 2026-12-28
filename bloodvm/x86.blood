@@ -1,0 +1,48 @@
+/// The parts of starting a microVM that differ on x86-64.
+namespace bloodvm
+
+/// The usual arguments, and Firecracker's for its minimal keyboard controller.
+const X86_BOOT_ARGS: str = "reboot=k panic=1 nomodule i8042.noaux i8042.nomux i8042.dumbkbd swiotlb=noforce console=ttyS0"
+
+/// Loads the kernel open as `file` and says how to enter it.
+priv fn load_x86_kernel(file: std.os.Fd, memory: host.Memory) -> vmm.x86.Kernel needs { std.sys.Fs, host.RamSys, host.IoSys } fails { BootError, vmm.BadAddress, std.sys.IoError, std.os.Errno } {
+    let size = std.sys.Fs.size(file)?
+    let examined = try vmm.x86.Kernel.examine(size) { at, len =>
+        let part = std.bytes.Bytes.new()
+        // A failed read leaves the part short, which `examine` refuses.
+        let _ = try std.sys.Fs.read_at(file, at, len, mut part)
+        part.into_vec()
+    }
+    let kernel = match move examined {
+        .Ok(k) => k
+        .Err(e) => fail BootError.BadConfig { why: match e {
+            .NotAKernel => "the kernel is neither an x86-64 ELF file nor a bzImage"
+            .Truncated => "the kernel file is cut short"
+            .Malformed => "the kernel file is malformed"
+            .TooLow => "the kernel wants to load below 1 MiB"
+            .No64BitEntry => "the bzImage has no 64-bit entry point"
+        } }
+    }
+    if kernel.end > memory.regions[0].size { fail BootError.BadConfig { why: "the kernel needs more memory than the guest has" } }
+    for p in kernel.pieces {
+        try { memory.load(file.borrow().raw_fd(), p)? } catch {
+            vmm.DiskError.Failed | vmm.DiskError.Address { .. } => fail BootError.BadConfig { why: "the kernel can't be read" }
+            vmm.BadAddress { at, len } => fail vmm.BadAddress { at, len }
+            std.os.Errno { code } => fail std.os.Errno { code }
+        }
+    }
+    kernel
+}
+
+/// Tells an x86-64 guest about its machine. Returns the address of what the
+/// boot vCPU is started with.
+priv fn describe_x86(m: vmm.x86.Machine, kernel: vmm.x86.Kernel) -> u64 needs { vmm.Ram } fails { BootError, vmm.BadAddress } {
+    if m.initrd is .Some((at, _)) && at < kernel.end { fail BootError.BadConfig { why: "the kernel and the initrd don't fit in guest memory" } }
+    // There is no PCI bus to look for.
+    let line = vmm.x86.with_arg(m.command_line, "pci=off")
+    for i in 0..m.devices.virtio { line = vmm.x86.with_arg(line, vmm.x86.virtio_arg(i)) }
+    try { vmm.x86.Machine { command_line: line, ..m }.describe(kernel)? } catch {
+        vmm.x86.CommandLineTooLong { .. } => fail BootError.BadConfig { why: "the kernel command line is too long" }
+        vmm.BadAddress { at, len } => fail vmm.BadAddress { at, len }
+    }
+}

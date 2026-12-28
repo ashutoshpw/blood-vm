@@ -1,0 +1,227 @@
+/// Builds a microVM from its configuration and runs it to the end.
+namespace bloodvm
+
+@derive(Show)
+pub enum BootError { BadConfig { why: str } }
+
+const DEFAULT_BOOT_ARGS: str = "reboot=k panic=1 nomodule swiotlb=noforce console=ttyS0"
+
+/// Every service a running VM needs from the process.
+pub bundle Host = { std.sys.Stdio, std.sys.Fs, std.sys.Threads, std.sys.Random, std.sys.Clock, host.ClockSys, host.RamSys, host.IoSys, host.PipeSys, host.TerminalSys, host.TapSys, host.SocketHost, std.os.Libc, host.seccomp.SeccompSys, host.Hypervisor }
+
+/// Where this host's guests find their devices and RAM.
+priv fn host_places() -> vmm.Places { if std.os.host_cpu() is .X86_64 { vmm.Places.x86() } else { vmm.Places.arm64() } }
+
+/// Maps `size` bytes of RAM where the guest expects them.
+priv fn map_ram(size: u64, pages: vmm.config.HugePages, track_dirty: bool) -> host.Memory needs { host.RamSys } fails { std.os.Errno } {
+    let memory = host.Memory.empty()
+    errdefer memory.unmap()
+    for range in host_places().ram(size) {
+        let part = host.Region.map_pages(range.at, range.len, pages, false)?
+        errdefer part.unmap()
+        memory = memory.with(if track_dirty { part.noting()? } else { part })
+    }
+    memory
+}
+
+/// Builds the VM and runs it to its end. If nobody asked for the start yet, the
+/// VM waits, complete, one message short of running its first instruction. It is
+/// taken apart, and `.None` returned, if the configuration changes meanwhile.
+pub fn run_vm(mut control: Control, filters: host.seccomp.Filters, nested: bool) -> Option<Stop> needs { Host } fails { BootError, vmm.BadAddress, host.Error, std.sys.IoError, std.os.Errno, vmm.image.Error, vmm.config.NetworkError, vmm.config.DriveError, host.TapOpenError } {
+    let started = std.perf.now_ns()
+    if control.from_file { control.begin() }
+    let c = control.config.clone()
+    let .Some(boot) = c.boot_source else { fail BootError.BadConfig { why: "Cannot start microvm without kernel configuration." } }
+    let cpus = c.machine.vcpu_count.to_u64()
+    if cpus == 0 || cpus > 32 { fail BootError.BadConfig { why: "The number of vCPUs ($cpus) exceeds the maximum for a KVM microVM (32)." } }
+    let ram_size = c.machine.mem_size_mib << 20
+    let x86 = std.os.host_cpu() is .X86_64
+    let pages = c.machine.huge_pages
+    if pages != .None && std.os.target() is .MacOs { fail BootError.BadConfig { why: "huge_pages need a Linux host" } }
+    let all_ram = map_ram(ram_size, pages, c.machine.track_dirty_pages)?
+    defer all_ram.unmap()
+    // On x86-64 this is only the RAM below the first hole.
+    let ram = all_ram.regions[0]
+
+    let kernel = std.sys.Fs.open(boot.kernel_image_path, .Read)?
+    defer std.sys.Fs.close_quiet(move kernel)
+    let x86_kernel: Option<vmm.x86.Kernel> = .None
+    let entry: u64 = 0
+    // The device tree goes here, and the initrd right below.
+    let fdt_at: u64 = ram.size
+    if x86 {
+        x86_kernel = .Some(load_x86_kernel(kernel, all_ram)?)
+    } else {
+        let kernel_size = std.sys.Fs.size(kernel)?
+        let header = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(kernel, 0, vmm.image.HEADER_SIZE, mut header)?
+        let place = vmm.image.place(header.view_of(), kernel_size, vmm.layout.DRAM_START, ram_size)?
+        ram.fill(place.load, kernel.borrow().raw_fd(), kernel_size)?
+        entry = place.load
+        fdt_at = vmm.layout.DRAM_START + ram_size - vmm.layout.FDT_MAX_SIZE
+    }
+    let initrd: Option<(u64, u64)> = .None
+    if boot.initrd_path is .Some(path) {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let size = std.sys.Fs.size(file)?
+        if size > ram.size / 2 { fail BootError.BadConfig { why: "the initrd doesn't fit in guest memory" } }
+        let at = (fdt_at - size) & ~0xffff
+        ram.fill(at, file.borrow().raw_fd(), size)?
+        initrd = .Some((at, size))
+    }
+
+    let board = Board.new(host_places(), control.meters, control.console, control.boot_timer)?
+    defer board.release()
+    defer board.close_files()
+    let args = (boot.boot_args ?? (if x86 { X86_BOOT_ARGS } else { DEFAULT_BOOT_ARGS })).clone()
+    let extras = Extras.new(c.machine.track_dirty_pages)
+    defer extras.unmap()
+    let ran = false
+    args = vmm.x86.with_arg(args, board.attach(c, mut extras)?.trim())
+    // Firecracker leaves the socket of a VM that ran, too.
+    defer { if !ran && c.vsock is .Some(v) { let _ = try std.sys.Fs.remove(v.uds_path) } }
+
+    let seed: [u8; 64] = [0; 64]
+    let random = std.sys.Random.bytes(64)?
+    for i in 0..64 { seed[i] = random[i] }
+    let vm = host.Hypervisor.create_vm(host.VmConfig { blank: std.mem.replace(mut control.blank, .None), ram: all_ram, cpus, smt: c.machine.smt, nested, track_dirty: c.machine.track_dirty_pages })?
+    let panel = host.Panel.none()
+    defer panel.close()
+    defer host.Hypervisor.close_vm(vm)
+    extras.show(vm)?
+    let memory = extras.with(all_ram)
+    board.connect_doorbells(vm)?
+    panel = host.Panel.open(vm, board.places, board.slots.len())?
+    let generation = std.sys.Random.bytes(vmm.generation.ID_SIZE)?
+    provide { vmm.Ram.Mapped(memory), vmm.Irq.Vm(vm, panel), vmm.Disk.Files(memory), vmm.Random.Host(memory), vmm.Tap.Host(memory), vmm.Streams.Sockets(memory), vmm.Clock.Monotonic, vmm.Reclaim.Pages(memory), vmm.Slots.Vm(vm, memory) } {
+        let context = match x86_kernel {
+            .Some(k) => {
+                entry = k.entry
+                vmm.generation.publish(generation, vmm.x86.SYSTEM_END)?
+                let devices = vmm.x86.AcpiDevices.after(board.slots.len())
+                describe_x86(vmm.x86.Machine { cpus, ram_size, command_line: args, initrd, devices }, k)?
+            }
+            .None => {
+                vmm.Ram.write(fdt_at, vmm.fdt.describe(vmm.fdt.Machine { cpus, ram_size, bootargs: args, initrd, virtio: board.slots.len().to_u32(), seed, nested }))?
+                vmm.generation.publish(generation, vmm.generation.SYSTEM_END)?
+                fdt_at
+            }
+        }
+        for slot in board.slots { board.show(slot) }
+        let crew = Crew.assemble(vm, panel, memory, cpus, board, filters.vcpu)?
+        defer crew.dismiss()
+        if !control.is_wanted() {
+            if control.await_start(true)? is .Changed { return .None }
+            started = std.perf.now_ns()
+        }
+        ran = true
+        control.terminal = host.hand_over_terminal()
+        filters.vmm.install()?
+        crew.start(entry, context)?
+        control.started()
+        std.sys.Stdio.eprintln("bloodvm: guest started after ${(std.perf.now_ns() - started) / 1000} us")
+        let why = attend(mut control, board, crew)?
+        std.sys.Stdio.eprintln("bloodvm: guest stopped ($why) after ${(std.perf.now_ns() - started) / 1000000} ms")
+        .Some(why)
+    }
+}
+
+/// Adds the devices `c` asks for, in the order that decides their slots, and
+/// opens what is behind them. Returns what the kernel must be told about them.
+pub fn Board.attach(mut b: Board, c: vmm.config.Config, mut extras: Extras) -> str needs { std.sys.Fs, host.RamSys, host.TapSys, host.SocketHost } fails { BootError, std.sys.IoError, std.os.Errno, vmm.config.NetworkError, host.TapOpenError } {
+    let args = ""
+    if c.balloon is .Some(options) {
+        if (try b.add_balloon(options, c.machine.mem_size_mib)) is .Err(e) { fail BootError.BadConfig { why: e.message() } }
+    }
+    let hotplug_at = if c.memory_hotplug is .Some(h) { extras.reserve(h, c.machine.huge_pages)? } else { 0 }
+    for d in c.drives {
+        let path = d.path_on_host ?? ""
+        let read_only = d.is_read_only ?? false
+        let file = std.sys.Fs.open(path, if read_only { .Read } else { .ReadWrite })?
+        // Unlike `fstat`, this also knows the size of a block device.
+        let size = try file.lseek(0, std.os.SEEK_END)
+        let id = host.disk_serial(file)
+        let fd = std.os.into_raw(move file)
+        errdefer { let _ = host.PipeSys.close(fd) }
+        let model = vmm.block.Block {
+            disk: vmm.DiskId { id: fd.to_u32() }
+            size: size?
+            read_only
+            writeback: d.cache_type == .Writeback
+            id
+        }
+        if d.is_root_device { args = vmm.x86.with_arg(args, d.root_args()) }
+        b.add_block(model, vmm.RateLimiter.new(d.rate_limiter, std.perf.now_ns()))
+    }
+    let interfaces: Vec<vmm.config.NetworkInterface> = []
+    for n in c.network { vmm.config.add_interface(mut interfaces, n.clone())? }
+    for n in interfaces { b.add_net(open_net(n)?, service_address(c, n.iface_id)) }
+    if c.vsock is .Some(v) { b.add_vsock(vmm.vsock.Vsock.new(v.guest_cid, v.uds_path.clone(), host.open_hub(v.uds_path)?)) }
+    // Only now is the socket ours to remove.
+    errdefer { if c.vsock is .Some(v) { let _ = try std.sys.Fs.remove(v.uds_path) } }
+    if (try vmm.pmem.check_root(c.pmem, c.drives.any { d => d.is_root_device })) is .Err(e) { fail BootError.BadConfig { why: e.message() } }
+    for i in 0..c.pmem.len() {
+        let p = c.pmem[i]
+        if p.root_device { args = vmm.x86.with_arg(args, "root=/dev/pmem$i ${if p.read_only { "ro" } else { "rw" }}") }
+        b.add_pmem(extras.open(p)?)
+    }
+    if c.entropy is .Some(e) { b.add_rng(vmm.RateLimiter.new(e.rate_limiter, std.perf.now_ns())) }
+    if c.memory_hotplug is .Some(h) { b.add_hotplug(h, hotplug_at) }
+    if b.slots.len() > b.places.slots { fail BootError.BadConfig { why: "there are more devices than interrupt lines" } }
+    args
+}
+
+/// Serves everything that happens outside the guest until the VM stops.
+priv fn attend(mut control: Control, board: Board, crew: Crew) -> Stop needs { DeviceHost, ControlHost, host.Hypervisor, host.IoSys, host.RamSys } fails { std.os.Errno } {
+    let vsock = board.vsock_fd()
+    let typing = true
+    loop {
+        while control.next() is .Some((client, action)) {
+            if action is .PrepareSnapshot { prepare } {
+                // The answer comes when the copy is done.
+                if (try control.prepare(client, prepare, crew)) is .Err(e) { control.answer(client, .Err(e.clone())) }
+                continue
+            }
+            let result = try control.operate(action, board, crew)
+            control.answer(client, result)
+        }
+        control.sweep()
+        let copying = control.go_on_preparing(crew)
+        let errands = board.agenda.errands()
+        // A paused guest gets its input later, and so does one that has yet to
+        // read what it got. `poll` ignores a negative descriptor.
+        let input = if typing && control.state == .Running && board.takes_input() { 0 } else { -1 }
+        let on: Vec<host.Watch> = [host.Watch { fd: crew.reports.out }, host.Watch { fd: input }, host.Watch { fd: board.agenda.bell.out }, host.Watch { fd: vsock }]
+        let own = on.len()
+        for e in errands { for fd in e.fds { on.push(host.Watch { fd }) } }
+        let api = on.len()
+        on.append_copy(control.watches())
+        let ready = host.wait_any(on, if copying { 0 } else { sooner(sooner(wait_time(errands), board.tick()), control.journal.wait_ms()) })?
+        if ready[0] {
+            match crew.hear()? {
+                .Ended { stop } => return stop
+                .Booted { at } => control.booted(at)
+                .Nothing => {}
+            }
+        }
+        if ready[1] { typing = type_from_stdin(board) }
+        if ready[2] { board.agenda.hush() }
+        if ready[3] { board.serve_vsock() }
+        let now = std.perf.now_ns()
+        for i in 0..errands.len() { if ready[own + 2 * i] || ready[own + 2 * i + 1] || errands[i].at <= now { board.tend(i, mut control.mmds) } }
+        control.exchange(ready[api..ready.len()])
+        if control.journal.is_due() { control.flush_metrics() }
+    }
+}
+
+/// Passes waiting input to the serial console, which must have room for a line.
+/// Returns false at end of input.
+priv fn type_from_stdin(board: Board) -> bool needs { host.PipeSys, vmm.Irq } {
+    let line: [u8; 64] = [0; 64]
+    match try host.PipeSys.read(0, mut line) {
+        .Ok(n) if n > 0 => { let _ = board.type_in(line[0..n.to_u64()]) ; true }
+        .Err(e) => e.code == std.os.EINTR || e.code == std.os.EAGAIN
+        _ => false
+    }
+}

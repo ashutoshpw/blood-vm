@@ -1,0 +1,37 @@
+/// Working sets: which guest pages a restored VM used, for the next restores.
+namespace bloodvm
+
+/// Lists the pages used so far, whether the VM runs or not. The kernel shows them
+/// in `/proc`, which a jail doesn't have; a list made outside works inside.
+pub fn save_working_set(path: str, memory: host.Memory) needs { std.os.Libc, host.IoSys, host.RamSys, host.PipeSys } fails { vmm.api.Refused } {
+    let used = try { memory.used()? } catch {
+        std.os.Errno { code } => fail vmm.api.Refused { why: "Working set error: Cannot read /proc/self/pagemap: ${os_error(std.os.Errno { code })}" }
+    }
+    let file = create_file(path, "working set", std.os.O_TRUNC)?
+    defer { let _ = host.PipeSys.close(file) }
+    let pages: u64 = 0
+    for r in memory.regions { pages += r.size / vmm.working_set.PAGE }
+    // A list that was cut short is refused later.
+    if !host.write_all(file, used.encode(pages)) { fail vmm.api.Refused { why: "Working set error: Cannot write the file" } }
+}
+
+/// The list to prepare guest memory of `size` bytes with, if there is a good one.
+/// It is only advice, so a bad one gets a warning and no more.
+priv fn read_working_set(p: vmm.api.LoadSnapshot, size: u64) -> Option<vmm.working_set.WorkingSet> needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let path = p.working_set_path?
+    let why = try {
+        // Opening a pipe would otherwise wait for a writer.
+        let file = std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)?
+        defer std.os.close_quiet(move file)
+        let data = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(file, 0, vmm.working_set.FILE_MAX + 1, mut data)?
+        let set = vmm.working_set.decode(data.view_of(), size / vmm.working_set.PAGE)
+        if set is .Some(_) { return set }
+        "it isn't a list for this snapshot"
+    } catch {
+        std.os.Errno { code } => os_error(std.os.Errno { code })
+        _ => "it can't be read"
+    }
+    std.sys.Stdio.eprintln("bloodvm: ignoring the working set $path: $why")
+    .None
+}

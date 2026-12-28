@@ -1,0 +1,140 @@
+/// What the API can change before the microVM starts.
+namespace bloodvm
+
+pub fn Control.configure(mut c: Control, a: vmm.api.Action) -> str needs { ControlHost } fails { vmm.api.Refused } {
+    if c.tell(a) is .Some(json) { return json.clone() }
+    match a {
+        .SetMachine { update } => c.set_machine((vmm.config.Machine {}).update(update)?)?
+        .PatchMachine { update } => c.set_machine(c.config.machine.update(update)?)?
+        .SetBootSource { source } => c.set_boot_source(source)?
+        .SetDrive { drive } => c.set_drive(drive)?
+        .SetEntropy { entropy } => {
+            c.config.entropy = .Some(entropy.clone())
+        }
+        .SetLogger { logger } => c.journal.set_logger(logger)?
+        .SetMetrics { metrics } => c.journal.set_metrics(metrics)?
+        .SetSerial { serial } => {
+            if serial.rate_limiter is .Some(_) { fail vmm.api.not_built("rate_limiter") }
+            let fd: i32 = 1
+            if serial.serial_out_path is .Some(path) { fd = open_for(path, "Serial error: Failed to open target file: ")? }
+            if c.console != 1 { let _ = host.PipeSys.close(c.console) }
+            c.console = fd
+        }
+        .SetNetwork { interface } => c.set_network(interface)?
+        .SetVsock { vsock } => { c.config.vsock = .Some(vsock.clone()) }
+        .SetBalloon { balloon } => c.set_balloon(balloon)?
+        .SetPmem { pmem } => c.set_pmem(pmem)?
+        .SetMemoryHotplug { hotplug } => {
+            if (try hotplug.validate()) is .Err(e) { fail vmm.api.Refused { why: "Memory hotplug config error: ${e.message()}" } }
+            c.config.memory_hotplug = .Some(hotplug.clone())
+        }
+        .GetBalloon => match c.config.balloon {
+            .Some(balloon) => return std.json.encode(balloon)
+            .None => fail vmm.api.Refused { why: "Balloon config error: No balloon device found." }
+        }
+        .SetMmdsConfig { config } => c.set_mmds(config)?
+        .GetMmds | .PutMmds { .. } | .PatchMmds { .. } => return c.use_mmds(a)?
+        _ => return pending(a)?
+    }
+    ""
+}
+
+/// Takes over a configuration file, with the checks of the API.
+pub fn Control.load(mut c: Control, text: str) needs { ControlHost } fails { vmm.api.Refused } {
+    let f = vmm.api.decode<vmm.config.Config>(std.bytes.of_str(text))?
+    if f.boot_source is .None { fail vmm.api.missing("boot-source", std.bytes.of_str(text.trim_end())) }
+    check_pending(f)?
+    if f.logger is .Some(logger) { let _ = c.configure(.SetLogger { logger: logger.clone() })? }
+    if f.metrics is .Some(metrics) { let _ = c.configure(.SetMetrics { metrics: metrics.clone() })? }
+    let section = vmm.api.decode<vmm.config.MachineSection>(std.bytes.of_str(text))?
+    if section.machine is .Some(update) {
+        let end = std.bytes.of_str(text.trim_end())
+        if update.vcpu_count is .None { fail vmm.api.missing("vcpu_count", end) }
+        if update.mem_size_mib is .None { fail vmm.api.missing("mem_size_mib", end) }
+        let _ = c.configure(.SetMachine { update: update.clone() })?
+    }
+    if f.boot_source is .Some(source) { c.set_boot_source(source)? }
+    for d in f.drives { c.set_drive(d)? }
+    if f.entropy is .Some(entropy) { let _ = c.configure(.SetEntropy { entropy: entropy.clone() })? }
+    for n in f.network { c.set_network(n)? }
+    if f.vsock is .Some(vsock) { let _ = c.configure(.SetVsock { vsock: vsock.clone() })? }
+    if f.balloon is .Some(balloon) { c.set_balloon(balloon)? }
+    if f.mmds is .Some(mmds) { c.set_mmds(mmds)? }
+    for p in f.pmem { c.set_pmem(p)? }
+    if f.memory_hotplug is .Some(hotplug) { let _ = c.configure(.SetMemoryHotplug { hotplug: hotplug.clone() })? }
+}
+
+priv fn Control.set_machine(mut c: Control, new: vmm.config.Machine) fails { vmm.api.Refused } {
+    if c.config.balloon is .Some(b) && b.amount_mib.to_u64() > new.mem_size_mib {
+        fail vmm.api.Refused { why: "Machine config error: The memory size (MiB) is smaller than the previously set balloon device target size." }
+    }
+    c.config.machine = new
+}
+
+priv fn Control.set_network(mut c: Control, one: vmm.config.NetworkInterface) fails { vmm.api.Refused } {
+    let why = try {
+        vmm.config.add_interface(mut c.config.network, one.clone())?
+        c.forget_service(one.iface_id)
+        return
+    } catch {
+        vmm.config.NetworkError.BadMac { mac } => "$mac is not a MAC address"
+        vmm.config.NetworkError.MacInUse { mac } => "The MAC address is already in use: $mac"
+        vmm.config.NetworkError.BadMtu { mtu } => "the MTU $mtu is not 68 to 65535"
+    }
+    fail vmm.api.Refused { why: "Network config error: $why" }
+}
+
+priv fn Control.set_balloon(mut c: Control, balloon: vmm.balloon.Config) fails { vmm.api.Refused } {
+    if balloon.amount_mib.to_u64() > c.config.machine.mem_size_mib { fail vmm.api.Refused { why: "Balloon config error: Amount of pages requested is too large." } }
+    c.config.balloon = .Some(balloon.clone())
+}
+
+/// Adds persistent memory, or replaces the device with the same ID.
+priv fn Control.set_pmem(mut c: Control, one: vmm.pmem.Config) needs { std.os.Libc } fails { vmm.api.Refused } {
+    if one.rate_limiter is .Some(_) { fail vmm.api.not_built("pmem rate limiters") }
+    if can_open(one.path_on_host, !one.read_only) is .Err(e) {
+        fail vmm.api.Refused { why: "Pmem config error: Error accessing underlying file: ${os_error(e)}" }
+    }
+    let all = c.config.pmem.clone()
+    let old = all.find_index { p => p.id == one.id }
+    match old {
+        .Some(at) => { all[at] = one.clone() }
+        .None => all.push(one.clone())
+    }
+    if (try vmm.pmem.check_root(all, c.config.drives.any { d => d.is_root_device })) is .Err(e) {
+        fail vmm.api.Refused { why: "Pmem config error: ${e.message()}" }
+    }
+    c.config.pmem = move all
+}
+
+priv fn Control.set_boot_source(mut c: Control, source: vmm.config.BootSource) needs { std.os.Libc } fails { vmm.api.Refused } {
+    if can_open(source.kernel_image_path, false) is .Err(e) {
+        fail vmm.api.Refused { why: "Boot source error: The kernel file cannot be opened: ${os_error(e)}" }
+    }
+    if source.initrd_path is .Some(path) && can_open(path, false) is .Err(e) {
+        fail vmm.api.Refused { why: "Boot source error: The initrd file cannot be opened due to invalid path or invalid permissions. ${os_error(e)}" }
+    }
+    c.config.boot_source = .Some(source.clone())
+}
+
+priv fn Control.set_drive(mut c: Control, drive: vmm.config.Drive) needs { std.os.Libc } fails { vmm.api.Refused } {
+    drive.check()?
+    let path = drive.path_on_host ?? ""
+    if can_open(path, !(drive.is_read_only ?? false)) is .Err(e) {
+        fail vmm.api.Refused { why: "Drive config error: Unable to create the virtio block device: ${backing_error(e, path)}" }
+    }
+    c.config.set_drive(drive.clone())?
+}
+
+pub fn backing_error(e: std.os.Errno, path: str) -> str { "Virtio backend error: Error manipulating the backing file: ${os_error(e)} $path" }
+
+/// Whether the monitor may use a file. It is opened again at the start.
+priv fn can_open(path: str, writes: bool) -> Result<(), std.os.Errno> needs { std.os.Libc } {
+    match move (try std.os.open(path, if writes { std.os.O_RDWR } else { std.os.O_RDONLY }, 0)) {
+        .Ok(fd) => {
+            std.os.close_quiet(move fd)
+            .Ok(())
+        }
+        .Err(e) => .Err(e)
+    }
+}

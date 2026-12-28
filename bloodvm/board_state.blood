@@ -1,0 +1,109 @@
+/// The devices in a snapshot. Their models are rebuilt from the configuration,
+/// so only what has changed since then is saved.
+namespace bloodvm
+
+/// One virtio slot: the part every device has, then the model's own.
+priv fn slot_state(device: vmm.virtio.Device, model: str) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    vmm.snapshot.push_part(mut w, device.save())
+    vmm.snapshot.push_part(mut w, std.bytes.of_str(model))
+    w.into_vec()
+}
+
+/// Restores the device in `saved` and returns the model's part.
+priv fn restore_slot<M: std.Json>(mut device: vmm.virtio.Device, saved: [u8]) -> M fails { vmm.snapshot.Bad } {
+    let r = std.bytes.Reader.new(saved)
+    let .Some(transport) = vmm.snapshot.read_part(mut r) else { fail .Contents }
+    device.restore(transport)?
+    let .Some(model) = vmm.snapshot.read_part(mut r) else { fail .Contents }
+    match try std.json.decode_bytes<M>(model) { .Ok(m) => m, .Err(_) => fail .Contents }
+}
+
+pub fn Board.save_serial(b: Board) -> Vec<u8> { std.sync.Shared.with_mutex(b.uart) { mut u => u.save() } }
+pub fn Board.save_platform(b: Board) -> Vec<u8> {
+    if b.is_x86() { return std.sync.Shared.with_mutex(b.keyboard) { mut k => k.save() } }
+    std.bytes.of_str(std.sync.Shared.with_mutex(b.platform) { mut p => std.json.encode(p) })
+}
+
+/// Saves every virtio device. Like Firecracker, this ends the vsock connections:
+/// they can't live in two VMs.
+pub fn Board.save_devices(b: Board) -> Vec<Vec<u8>> needs { vmm.Ram, vmm.Irq, vmm.Streams } {
+    let now = std.perf.now_ns()
+    let out: Vec<Vec<u8>> = []
+    for slot in b.slots {
+        out.push(match slot {
+            .Block { index } => std.sync.Shared.with_mutex(b.blocks[index]) { mut p => slot_state(p.device, std.json.encode(p.limiter.save(now))) }
+            .Net { index } => std.sync.Shared.with_mutex(b.nets[index]) { mut p => slot_state(p.device, std.json.encode(p.model.save(now))) }
+            .Rng => std.sync.Shared.with_mutex(b.rng) { mut p => slot_state(p.device, std.json.encode(p.limiter.save(now))) }
+            .Vsock { index } => std.sync.Shared.with_mutex(b.vsocks[index]) { mut p =>
+                let model = p.model.save(mut p.device)
+                slot_state(p.device, std.json.encode(model))
+            }
+            .Memory { slot: .Balloon } => std.sync.Shared.with_mutex(b.memory.balloons[0]) { mut p => slot_state(p.device, std.json.encode(p.model)) }
+            .Memory { slot: .Hotplug } => std.sync.Shared.with_mutex(b.memory.hotplugs[0]) { mut p => slot_state(p.device, std.json.encode(p.model.save())) }
+            .Memory { slot: .Pmem { index } } => std.sync.Shared.with_mutex(b.memory.pmems[index]) { mut p => slot_state(p.device, "") }
+        })
+    }
+    out
+}
+
+/// Fills a board with the same devices, none of them used yet, and sets them
+/// to work on whatever the guest had queued. The guest must not run yet.
+pub fn Board.restore(b: Board, s: vmm.snapshot.State, mut mmds: vmm.mmds.Mmds) needs { DeviceHost } fails { vmm.snapshot.Bad } {
+    if s.devices.len() != b.slots.len() { fail .Contents }
+    let uart = vmm.serial.Uart.restore(s.serial)?
+    std.sync.Shared.with_mutex(b.uart) { mut u => u = uart.clone() }
+    if b.is_x86() {
+        let keyboard = vmm.x86.Keyboard.restore(s.platform)?
+        std.sync.Shared.with_mutex(b.keyboard) { mut k => k = keyboard.clone() }
+    } else {
+        let platform = match try std.json.decode_bytes<Platform>(s.platform) { .Ok(p) => p, .Err(_) => fail .Contents }
+        std.sync.Shared.with_mutex(b.platform) { mut p => p = platform.clone() }
+    }
+    for i in 0..b.slots.len() {
+        if (try b.restore_device(b.slots[i], s.devices[i])) is .Err(bad) { fail bad }
+        b.show(b.slots[i])
+        b.tend(i, mut mmds)
+    }
+}
+
+priv fn Board.restore_device(b: Board, slot: Slot, saved: [u8]) needs { DeviceHost } fails { vmm.snapshot.Bad } {
+    let now = std.perf.now_ns()
+    let done: Result<(), vmm.snapshot.Bad> = match slot {
+        .Block { index } => std.sync.Shared.with_mutex(b.blocks[index]) { mut p => try {
+            p.limiter = vmm.RateLimiter.restore(restore_slot<vmm.RateLimiter>(mut p.device, saved)?, now)
+            // The drive may be another file by now.
+            let size = p.model.config()
+            if p.device.config != size { p.device.set_config(size) }
+        } }
+        .Net { index } => std.sync.Shared.with_mutex(b.nets[index]) { mut p => try {
+            p.model.restore(restore_slot<vmm.net.Saved>(mut p.device, saved)?, now)
+            if p.device.is_active() { set_offloads(mut p) }
+        } }
+        .Rng => std.sync.Shared.with_mutex(b.rng) { mut p => try { p.limiter = vmm.RateLimiter.restore(restore_slot<vmm.RateLimiter>(mut p.device, saved)?, now) } }
+        .Vsock { index } => std.sync.Shared.with_mutex(b.vsocks[index]) { mut p => try { p.model.restore(restore_slot<vmm.vsock.Saved>(mut p.device, saved)?) } }
+        .Memory { slot: .Balloon } => std.sync.Shared.with_mutex(b.memory.balloons[0]) { mut p => try {
+            p.model.restore(restore_slot<vmm.balloon.Balloon>(mut p.device, saved)?)?
+            p.due = now + p.model.interval().to_u64() * 1_000_000_000
+        } }
+        .Memory { slot: .Hotplug } => std.sync.Shared.with_mutex(b.memory.hotplugs[0]) { mut p => try { p.model.restore(restore_slot<vmm.hotplug.Saved>(mut p.device, saved)?)? } }
+        .Memory { slot: .Pmem { index } } => std.sync.Shared.with_mutex(b.memory.pmems[index]) { mut p => try {
+            // The guest found the memory at this place and size.
+            let place = p.device.config.clone()
+            let r = std.bytes.Reader.new(saved)
+            let .Some(transport) = vmm.snapshot.read_part(mut r) else { fail vmm.snapshot.Bad.Contents }
+            p.device.restore(transport)?
+            if p.device.config != place { fail vmm.snapshot.Bad.Contents }
+        } }
+    }
+    done?
+}
+
+/// Makes every write to disks and persistent memory so far durable, whatever
+/// the drive's cache type.
+pub fn Board.sync_files(b: Board) needs { host.IoSys } fails { std.os.Errno } {
+    let files: Vec<vmm.DiskId> = []
+    for one in b.blocks { files.push(std.sync.Shared.with_mutex(one) { mut p => p.model.disk }) }
+    for one in b.memory.pmems { files.push(std.sync.Shared.with_mutex(one) { mut p => p.model.file }) }
+    for f in files { let _ = host.IoSys.fsync(f.id.to_i32())? }
+}

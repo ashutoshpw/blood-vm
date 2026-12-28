@@ -1,0 +1,7 @@
+Package {
+    name: "bloodvm"
+    version: "0.1.0"
+    entry: "bloodvm.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "vmm" }, Dep { name: "host", allow_ffi: true }]
+}

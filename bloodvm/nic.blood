@@ -1,0 +1,162 @@
+/// Network interfaces on the board, and the metadata service behind them.
+namespace bloodvm
+
+pub struct NetPart {
+    pub device: vmm.virtio.Device
+    pub model: vmm.net.Net
+    /// The metadata service's end of the wire. Empty if it isn't on this interface.
+    pub service: Vec<vmm.mmds.Stack> = []
+}
+
+/// Adds an interface. The metadata service answers there at `service`, if given.
+pub fn Board.add_net(mut b: Board, move model: vmm.net.Net, service: Option<u32>) {
+    let device = vmm.virtio.Device.new(vmm.virtio.ID_NET, b.next_line(), model.features(), model.config(), [256, 256])
+    b.slots.push(.Net { index: b.nets.len() })
+    b.agenda.add_slot()
+    let part = NetPart { device, model }
+    if service is .Some(address) { part.service.push(vmm.mmds.Stack.new(address)) }
+    b.nets.push_linear(std.sync.Shared.new_mutex(move part))
+    b.doorbells.push(-1)
+}
+
+/// Leaves to the kernel what it can do without stopping a vCPU.
+///
+/// A network queue's notifications wake the main thread, which does all network
+/// work. Frames then go out in batches while the guest runs on, where a vCPU
+/// would leave the guest for each one.
+///
+/// Acknowledging a queue interrupt does nothing at all, so its reason stays set:
+/// the next interrupt has the driver look at its queues even if that one only
+/// announces a new configuration.
+pub fn Board.connect_doorbells(mut b: Board, vm: host.Vm) needs { host.Hypervisor } fails { host.Error } {
+    for i in 0..b.slots.len() {
+        let device = b.places.virtio + i * vmm.layout.MMIO_SLOT
+        if b.slots[i] is .Net { index } { b.doorbells[index] = host.Hypervisor.doorbell(vm, device + vmm.virtio.NOTIFY)? }
+        if host.Hypervisor.shows_registers() { host.Hypervisor.ignore(vm, device + vmm.virtio.INTERRUPT_ACK, vmm.virtio.INTERRUPT_QUEUE)? }
+    }
+}
+
+/// Builds the model of one configured interface.
+pub fn open_net(c: vmm.config.NetworkInterface) -> vmm.net.Net needs { host.TapSys } fails { host.TapOpenError, vmm.config.NetworkError } {
+    let now = std.perf.now_ns()
+    let mac: Option<[u8; 6]> = .None
+    if c.guest_mac is .Some(text) { mac = .Some(vmm.config.parse_mac(text)?) }
+    let net = vmm.net.Net.new(host.open_tap(c.host_dev_name)?, mac, c.mtu.map { move m => m.to_u16() })
+    net.rx_limiter = vmm.RateLimiter.new(c.rx_rate_limiter, now)
+    net.tx_limiter = vmm.RateLimiter.new(c.tx_rate_limiter, now)
+    net
+}
+
+/// Changes the rate limits of interface `index`. What is `.None` stays as it is.
+pub fn Board.limit_net(b: Board, index: u64, rx: Option<vmm.config.RateLimiter>, tx: Option<vmm.config.RateLimiter>) needs { host.PipeSys } {
+    let now = std.perf.now_ns()
+    std.sync.Shared.with_mutex(b.nets[index]) { mut p =>
+        if rx is .Some(limits) { p.model.rx_limiter.update(limits, now) }
+        if tx is .Some(limits) { p.model.tx_limiter.update(limits, now) }
+        b.agenda.post(p.device.line, net_errand(p, b.doorbells[index]))
+    }
+}
+
+priv bundle NetHost = { vmm.Ram, vmm.Irq, vmm.Tap, vmm.Clock }
+
+priv fn store_net(mut p: NetPart, reg: u64, size: u8, value: u64) needs { NetHost } {
+    match p.device.store(reg, size, value) {
+        .Activate => set_offloads(mut p)
+        .Reset => p.model.reset()
+        _ => {}
+    }
+}
+
+/// Lets the host send frames as unfinished as the driver takes them.
+priv fn set_offloads(mut p: NetPart) needs { vmm.Irq, vmm.Tap } {
+    if (try vmm.Tap.set_offloads(p.model.tap, vmm.net.offloads(p.device.acked))) is .Err(_) { p.device.stop() }
+}
+
+/// How long to look for more frames before sleeping until the next one. To be
+/// woken takes about as long, and costs the guest an exit.
+const PATIENCE_NS: u64 = 30_000
+/// How long sending must pause before the guest hears of the frames sent. An
+/// interrupt for every few frames costs it more than sending them.
+const PAUSE_NS: u64 = 10_000
+/// How long one interface may keep other devices waiting.
+const TURN_NS: u64 = 1_000_000
+
+priv fn tend_net(m: vmm.metrics.Meters, index: u64, mut p: NetPart, bell: i32, mut mmds: vmm.mmds.Mmds) needs { NetHost, host.PipeSys } {
+    // Emptied before the queues are looked at, so no later ring is lost.
+    let rings: [u8; 8] = [0; 8]
+    let _ = try host.PipeSys.read(bell, mut rings)
+    let could_send = !p.model.tx_limiter.is_blocked()
+    let could_receive = !p.model.rx_limiter.is_blocked()
+    provide { vmm.Tap.Counted() } {
+        exchange(mut p, mut mmds)
+        m.count_net(index, vmm.TapCount.tally())
+    }
+    if could_send && p.model.tx_limiter.blocked_until != 0 { m.add(vmm.metrics.net_slot(index, vmm.metrics.NET_TX_THROTTLED), 1) }
+    if could_receive && p.model.rx_limiter.blocked_until != 0 { m.add(vmm.metrics.net_slot(index, vmm.metrics.NET_RX_THROTTLED), 1) }
+    for stack in mut p.service {
+        m.count_mmds(std.mem.take(mut stack.counts), std.mem.take(mut mmds.rx_invalid_token), std.mem.take(mut mmds.rx_no_token))
+    }
+}
+
+/// Moves frames both ways until neither side has any for a while.
+priv fn exchange(mut p: NetPart, mut mmds: vmm.mmds.Mmds) needs { NetHost } {
+    p.model.hurried = false
+    let start = std.perf.now_ns()
+    let last = start
+    while p.device.is_active() {
+        let before = p.model.moved
+        let sends = !p.model.tx_limiter.is_blocked()
+        if sends { transmit(mut p.device, mut p.model, mut p.service, mut mmds) }
+        receive(mut p.device, mut p.model, mut p.service)
+        let now = std.perf.now_ns()
+        if p.model.moved != before { last = now }
+        // Frames that came in take the news along: one interrupt does for both.
+        let received = p.device.unreported(vmm.net.RX) != 0
+        if received || now - last >= PAUSE_NS || now - start >= TURN_NS || p.device.unreported(vmm.net.TX) >= p.device.queues[vmm.net.TX].size / 2 { p.device.report(vmm.net.TX) }
+        if received { p.device.report(vmm.net.RX) }
+        if now - start >= TURN_NS {
+            p.model.hurried = true
+            return
+        }
+        if now - last >= PATIENCE_NS && !(sends && p.device.enable_notify(vmm.net.TX)) { return }
+    }
+}
+
+/// Both ways leave the interrupt to the caller.
+priv fn transmit(mut d: vmm.virtio.Device, mut n: vmm.net.Net, mut service: Vec<vmm.mmds.Stack>, mut mmds: vmm.mmds.Mmds) needs { NetHost } {
+    d.drain(vmm.net.TX) { mut q => try { n.transmit(mut q, { frame => divert(mut service, frame, mut mmds) })?; false } }
+}
+
+/// Gives the metadata service `frame`, vnet header included, if it is for it.
+priv fn divert(mut service: Vec<vmm.mmds.Stack>, frame: [vmm.virtio.Segment], mut mmds: vmm.mmds.Mmds) -> bool needs { vmm.Ram, vmm.Clock } {
+    if service.is_empty() { return false }
+    let body = vmm.virtio.cut(frame, vmm.net.HEADER_SIZE, vmm.net.MAX_FRAME)
+    try {
+        if !service[0].wants(vmm.virtio.gather(body, vmm.mmds.PEEK_SIZE)?) { return false }
+        service[0].receive(vmm.virtio.gather(body, vmm.net.MAX_FRAME)?, vmm.Clock.now(), mut mmds)
+    } catch { vmm.BadAddress { .. } => false }
+}
+
+priv fn receive(mut d: vmm.virtio.Device, mut n: vmm.net.Net, mut service: Vec<vmm.mmds.Stack>) needs { NetHost } {
+    let accepted = d.acked
+    d.drain(vmm.net.RX) { mut q => try { n.receive(mut q, accepted, { => answer(mut service) })?; false } }
+}
+
+priv fn answer(mut service: Vec<vmm.mmds.Stack>) -> Option<Vec<u8>> needs { vmm.Clock } {
+    if service.is_empty() { .None } else { service[0].next_frame(vmm.Clock.now()) }
+}
+
+priv fn net_errand(p: NetPart, bell: i32) -> Errand {
+    if !p.device.is_active() { return Errand {} }
+    let errand = Errand { at: std.num.min(due(p.model.rx_limiter), due(p.model.tx_limiter)), fds: [-1, bell] }
+    if p.model.hurried { errand.at = 0 }
+    // Without a queue to put them in, frames would wake the main thread forever.
+    if p.model.wants_frames() && p.device.queues[vmm.net.RX].is_valid() {
+        errand.fds[0] = p.model.tap.id.to_i32()
+        for stack in p.service { errand.at = std.num.min(errand.at, stack.due() ?? std.u64.MAX) }
+    }
+    errand
+}
+
+/// When a limited queue must be served again.
+priv fn due(l: vmm.RateLimiter) -> u64 { if l.blocked_until == 0 { std.u64.MAX } else { l.blocked_until } }

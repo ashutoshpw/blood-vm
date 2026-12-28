@@ -1,0 +1,70 @@
+/// The metadata service as the control plane sees it. The main thread alone
+/// uses the store: it answers the API and does all network work.
+namespace bloodvm
+
+/// Firecracker's store holds as much as an API request unless told otherwise.
+priv fn open_mmds(o: Options) -> vmm.mmds.Mmds needs { std.sys.Random } fails { vmm.api.Refused } {
+    let key: [u8; 32] = [0; 32]
+    match try std.sys.Random.bytes(key.len()) {
+        .Ok(random) => for i in 0..key.len() { key[i] = random[i] }
+        .Err(e) => fail vmm.api.Refused { why: "The host has no random numbers for the metadata service: ${os_error(e)}" }
+    }
+    vmm.mmds.Mmds.new(key, o.mmds_size_limit ?? o.http_api_max_payload_size)
+}
+
+/// Fills the store from the file that `--metadata` names.
+pub fn Control.load_metadata(mut c: Control, path: str) needs { ControlHost } fails { vmm.api.Refused } {
+    let data = try { std.json.Value.parse(std.sys.Fs.read_text(path)?)? } catch {
+        std.sys.IoError { kind, .. } => fail vmm.api.Refused { why: "$path: ${kind.message()}" }
+        std.Malformed { .. } | std.json.Bad { .. } => fail vmm.api.Refused { why: "MMDS error: metadata provided not valid json" }
+    }
+    if (try c.mmds.put(data)) is .Err(e) { fail e.refusal() }
+    c.log("Successfully added metadata to mmds from file")
+}
+
+/// Follows `PUT /mmds/config`.
+pub fn Control.set_mmds(mut c: Control, config: vmm.mmds.Config) fails { vmm.api.Refused } {
+    let known: Vec<str> = []
+    for n in c.config.network { known.push(n.iface_id.clone()) }
+    let address = match try config.address(known) {
+        .Ok(at) => at
+        .Err(e) => fail vmm.api.Refused { why: "MMMDS config error: ${e.message()}" }
+    }
+    c.mmds.configure(config, c.journal.format.id)
+    // `GET /vm/config` shows the interfaces in their own order.
+    let used: Vec<str> = []
+    for id in known { if config.network_interfaces.any({ one => one == id }) { used.push(id.clone()) } }
+    c.config.mmds = .Some(vmm.mmds.Config {
+        network_interfaces: move used
+        ipv4_address: .Some(std.sys.Ipv4Addr.from_bits(address).text())
+        ..config.clone()
+    })
+}
+
+/// Stops the service on an interface that was replaced, as Firecracker does.
+pub fn Control.forget_service(mut c: Control, id: str) {
+    let .Some(config) = c.config.mmds else { return }
+    let left = config.clone()
+    left.network_interfaces.retain({ one => one != id })
+    c.config.mmds = if left.network_interfaces.is_empty() { .None } else { .Some(left) }
+}
+
+/// The address where the service answers on interface `id`, if it does.
+pub fn service_address(c: vmm.config.Config, id: str) -> Option<u32> {
+    let config = c.mmds?
+    if !config.network_interfaces.any({ one => one == id }) { return .None }
+    (try config.address(config.network_interfaces)).ok()
+}
+
+/// Reads or changes the store.
+pub fn Control.use_mmds(mut c: Control, a: vmm.api.Action) -> str fails { vmm.api.Refused } {
+    let result = try {
+        match a {
+            .PutMmds { data } => c.mmds.put(data)?
+            .PatchMmds { data } => c.mmds.patch(data)?
+            _ => return c.mmds.get()?
+        }
+    }
+    if result is .Err(e) { fail e.refusal() }
+    ""
+}

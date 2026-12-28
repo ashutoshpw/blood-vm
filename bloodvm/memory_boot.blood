@@ -1,0 +1,67 @@
+/// Sets up memory beyond the boot memory: hotpluggable and persistent.
+namespace bloodvm
+
+/// Ranges past boot memory, from `vmm.layout.EXTRA_START` up.
+pub struct Extras {
+    next: u64
+    hotplug: Option<host.Region>
+    files: Vec<FileRegion>
+    /// Hotplugged memory must be ready for `Diff` snapshots.
+    track_dirty: bool
+}
+
+@derive(Copy)
+priv struct FileRegion { memory: host.Region, read_only: bool }
+
+pub fn Extras.new(track_dirty: bool) -> Extras { Extras { next: vmm.layout.EXTRA_START, hotplug: .None, files: [], track_dirty } }
+
+/// Takes the next `size` bytes of guest addresses.
+priv fn Extras.take(mut x: Extras, size: u64) -> u64 fails { BootError } {
+    if size > vmm.layout.EXTRA_END - x.next { fail BootError.BadConfig { why: "the guest has no address space left for this much memory" } }
+    let at = x.next
+    x.next += size
+    at
+}
+
+/// Reserves hotpluggable memory. Firecracker puts it before persistent memory,
+/// so call this first.
+pub fn Extras.reserve(mut x: Extras, c: vmm.hotplug.Config, pages: vmm.config.HugePages) -> u64 needs { host.RamSys } fails { BootError, std.os.Errno } {
+    if (try c.validate()) is .Err(e) { fail BootError.BadConfig { why: e.message() } }
+    let size = c.total_size_mib.to_u64() << 20
+    let at = x.take(size)?
+    let range = host.Region.reserve(at, size, c.slot_size_mib.to_u64() << 20, pages)?
+    x.hotplug = .Some(if x.track_dirty { range.noting()? } else { range })
+    at
+}
+
+/// Opens and maps the file behind one persistent memory device.
+pub fn Extras.open(mut x: Extras, c: vmm.pmem.Config) -> vmm.pmem.Pmem needs { std.sys.Fs, host.RamSys, host.PipeSys } fails { BootError, std.os.Errno, std.sys.IoError } {
+    let file = std.sys.Fs.open(c.path_on_host, if c.read_only { .Read } else { .ReadWrite })?
+    // The file stays open as long as the process, like a disk.
+    let len = try std.sys.Fs.size(file)
+    let fd = std.os.into_raw(move file)
+    errdefer { let _ = host.PipeSys.close(fd) }
+    let bytes = len?
+    if bytes == 0 { fail BootError.BadConfig { why: "Error backing file size is 0" } }
+    let size = vmm.pmem.mapped_size(bytes)
+    let at = x.take(size)?
+    x.files.push(FileRegion { memory: host.Region.open_file(at, size, fd, bytes, c.read_only)?, read_only: c.read_only })
+    vmm.pmem.Pmem { file: vmm.DiskId { id: fd.to_u32() }, at, size }
+}
+
+pub fn Extras.unmap(x: Extras) needs { host.RamSys } {
+    for f in x.files { f.memory.unmap() }
+    if x.hotplug is .Some(r) { r.unmap() }
+}
+
+/// Shows the guest its persistent memory.
+pub fn Extras.show(x: Extras, vm: host.Vm) needs { host.Hypervisor } fails { host.Error } {
+    for i in 0..x.files.len() { x.files[i].memory.show(vm, i, x.files[i].read_only)? }
+}
+
+/// All memory devices may use: `ram` and what is hotplugged.
+pub fn Extras.with(x: Extras, ram: host.Memory) -> host.Memory {
+    let all = ram
+    if x.hotplug is .Some(r) { all.add(r) }
+    all
+}
