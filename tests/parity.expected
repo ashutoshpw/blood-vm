@@ -1,0 +1,58 @@
+>>> raw GET /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+firecracker All previous unanswered requests will be dropped." }HTTP/1.1 400 
+>>> raw GET /version HTTP/1.1\r\nX: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+bloodvm     All previous unanswered requests will be dropped." }
+firecracker All previous unanswered requests will be dropped." }HTTP/1.1 400 
+firecracker All previous unanswered requests will be dropped." }HTTP/1.1 400 
+firecracker All previous unanswered requests will be dropped." }HTTP/1.1 400 
+firecracker All previous unanswered requests will be dropped." }HTTP/1.1 200 
+firecracker {"firecracker_version":"1.19.0"}
+>>> PUT /machine-config {"vcpu_count": 2, "mem_size_mib": 256, "foo": 1}
+bloodvm     {"fault_message":"An error occurred when deserializing the json body of a request: unknown field `foo` at line 1 column 44."}
+firecracker {"fault_message":"An error occurred when deserializing the json body of a request: unknown field `foo`, expected one of `vcpu_count`, `mem_size_mib`, `smt`, `cpu_template`, `track_dirty_pages`, `huge_pages`, `pcie_hotplug_ports`, `mem_backend` at line 1 column 44."}
+>>> PUT /machine-config {"vcpu_count": 2, "mem_size_mib": 256, "huge_pages": "3M"}
+bloodvm     {"fault_message":"An error occurred when deserializing the json body of a request: unknown variant `3M` at line 1 column 57."}
+firecracker {"fault_message":"An error occurred when deserializing the json body of a request: unknown variant `3M`, expected one of `None`, `Transparent`, `2M` at line 1 column 57."}
+>>> PUT /machine-config {"vcpu_count": 2, "mem_size_mib": 256, "cpu_template": "T2"}
+bloodvm     Deprecation: true
+bloodvm     {"fault_message":"BloodVM does not support cpu_template yet."}
+firecracker {"fault_message":"An error occurred when deserializing the json body of a request: unknown variant `T2`, expected `V1N1` or `None` at line 1 column 59."}
+>>> PUT /boot-source {"kernel_image_path": "/guest/Image", "extra": 1}
+bloodvm     {"fault_message":"An error occurred when deserializing the json body of a request: unknown field `extra` at line 1 column 45."}
+firecracker {"fault_message":"An error occurred when deserializing the json body of a request: unknown field `extra`, expected one of `kernel_image_path`, `initrd_path`, `boot_args` at line 1 column 45."}
+>>> PUT /drives/data {"drive_id": "data", "is_root_device": false, "path_on_host": "/guest/disk.img", "cache_type": "Bad"}
+bloodvm     {"fault_message":"An error occurred when deserializing the json body of a request: unknown variant `Bad` at line 1 column 100."}
+firecracker {"fault_message":"An error occurred when deserializing the json body of a request: unknown variant `Bad`, expected `Unsafe` or `Writeback` at line 1 column 100."}
+>>> PUT /entropy {"x": 1}
+bloodvm     {"fault_message":"An error occurred when deserializing the json body of a request: unknown field `x` at line 1 column 4."}
+firecracker {"fault_message":"An error occurred when deserializing the json body of a request: unknown field `x`, expected `rate_limiter` at line 1 column 4."}
+>>> PUT /serial {"x": 1}
+bloodvm     {"fault_message":"An error occurred when deserializing the json body of a request: unknown field `x` at line 1 column 4."}
+firecracker {"fault_message":"An error occurred when deserializing the json body of a request: unknown field `x`, expected `serial_out_path` or `rate_limiter` at line 1 column 4."}
+>>> PUT /network-interfaces/eth0 {"iface_id": "eth0", "host_dev_name": "tap0", "guest_mac": "zz"}
+bloodvm     {"fault_message":"An error occurred when deserializing the json body of a request: The provided MAC address is invalid."}
+firecracker {"fault_message":"An error occurred when deserializing the json body of a request: The provided MAC address is invalid. at line 1 column 64."}
+>>> PATCH /vm {"state": "x"}
+bloodvm     {"fault_message":"An error occurred when deserializing the json body of a request: unknown variant `x` at line 1 column 13."}
+firecracker {"fault_message":"An error occurred when deserializing the json body of a request: unknown variant `x`, expected `Paused` or `Resumed` at line 1 column 13."}
+>>> PUT /actions {"action_type": "x"}
+bloodvm     {"fault_message":"An error occurred when deserializing the json body of a request: unknown variant `x` at line 1 column 19."}
+firecracker {"fault_message":"An error occurred when deserializing the json body of a request: unknown variant `x`, expected one of `FlushMetrics`, `InstanceStart`, `SendCtrlAltDel` at line 1 column 19."}
+>>> PUT /logger {"level": "Loud"}
+bloodvm     {"fault_message":"An error occurred when deserializing the json body of a request: Invalid LevelFilter."}
+firecracker {"fault_message":"An error occurred when deserializing the json body of a request: Invalid LevelFilter at line 1 column 17."}
+>>> GET /vm/config
+bloodvm     {"balloon":null,"drives":[{"drive_id":"root","partuuid":null,"is_root_device":false,"cache_type":"Unsafe","is_read_only":true,"discard":false,"num_queues":null,"path_on_host":"/guest/disk.img","rate_limiter":null,"io_engine":"Sync","blk_size":512,"topology":{"physical_block_exp":0,"alignment_offset"
+firecracker {"balloon":null,"drives":[{"drive_id":"data","partuuid":null,"is_root_device":false,"cache_type":"Writeback","is_read_only":false,"discard":false,"num_queues":null,"path_on_host":"/guest/disk.img","rate_limiter":null,"io_engine":"Sync","blk_size":512,"topology":{"physical_block_exp":0,"alignment_off
+>>> PATCH /network-interfaces/eth0 {"iface_id": "eth0", "host_dev_name": "tap0"}
+bloodvm     {"fault_message":"An error occurred when deserializing the json body of a request: unknown field `host_dev_name` at line 1 column 36."}
+firecracker {"fault_message":"An error occurred when deserializing the json body of a request: unknown field `host_dev_name`, expected one of `iface_id`, `rx_rate_limiter`, `tx_rate_limiter` at line 1 column 36."}
+>>> PUT /actions {"action_type": "InstanceStart"}
+bloodvm     {"fault_message":"Start microvm error: the kernel is neither an x86-64 ELF file nor a bzImage"}
+firecracker {"fault_message":"Start microvm error: System configuration error: Cannot load kernel due to invalid memory configuration or invalid kernel image: Kernel Loader: failed to load bzImage kernel image: Kernel Loader: Invalid bzImage"}
+>>> PUT /machine-config {"vcpu_count": 2, "mem_size_mib": 256, "cpu_template": "T2"}
+bloodvm     HTTP/1.1 400 
+bloodvm     Content-Type: application/json
+bloodvm     
+bloodvm     {"fault_message":"BloodVM does not support cpu_template yet."}
+firecracker HTTP/1.1 204 
