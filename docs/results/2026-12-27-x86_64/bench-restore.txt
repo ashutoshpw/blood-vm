@@ -1,0 +1,234 @@
+round 1
+a bare loop
+restore 128 MiB bloodvm: min 2027 median 8653 p95 15762 us, 30 runs
+restore 128 MiB firecracker: min 3240 median 10612 p95 20521 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 9303 median 16217 p95 25001 us, 30 runs
+restore 128 MiB firecracker: min 10580 median 18417 p95 28029 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 3432 median 7299 p95 15041 us, 30 runs
+restore 512 MiB firecracker: min 2265 median 8453 p95 22566 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 8593 median 15797 p95 28612 us, 30 runs
+restore 512 MiB firecracker: min 11203 median 17513 p95 26941 us, 30 runs
+round 2
+a bare loop
+restore 128 MiB bloodvm: min 2199 median 6457 p95 18806 us, 30 runs
+restore 128 MiB firecracker: min 4489 median 11031 p95 24691 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 12216 median 17265 p95 27440 us, 30 runs
+restore 128 MiB firecracker: min 13259 median 22550 p95 38641 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 2949 median 6569 p95 14860 us, 30 runs
+restore 512 MiB firecracker: min 4193 median 7454 p95 16046 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 10957 median 14541 p95 27554 us, 30 runs
+restore 512 MiB firecracker: min 4813 median 12445 p95 35574 us, 30 runs
+round 3
+a bare loop
+restore 128 MiB bloodvm: min 2274 median 6534 p95 15192 us, 30 runs
+restore 128 MiB firecracker: min 2904 median 8080 p95 15028 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 9853 median 16169 p95 21995 us, 30 runs
+restore 128 MiB firecracker: min 4717 median 10406 p95 18915 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 2166 median 6369 p95 10036 us, 30 runs
+restore 512 MiB firecracker: min 4355 median 7545 p95 25005 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 8160 median 14598 p95 21526 us, 30 runs
+restore 512 MiB firecracker: min 10100 median 16033 p95 21845 us, 30 runs
+round 4
+a bare loop
+restore 128 MiB bloodvm: min 2936 median 8744 p95 23370 us, 30 runs
+restore 128 MiB firecracker: min 4808 median 8205 p95 19871 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 13674 median 18513 p95 35911 us, 30 runs
+restore 128 MiB firecracker: min 14598 median 21304 p95 28926 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 2541 median 9537 p95 19986 us, 30 runs
+restore 512 MiB firecracker: min 4467 median 9985 p95 17574 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 13334 median 23015 p95 30246 us, 30 runs
+restore 512 MiB firecracker: min 9249 median 15121 p95 37838 us, 30 runs
+round 5
+a bare loop
+restore 128 MiB bloodvm: min 1739 median 9016 p95 21920 us, 30 runs
+restore 128 MiB firecracker: min 6065 median 13033 p95 25995 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 9959 median 18944 p95 32966 us, 30 runs
+restore 128 MiB firecracker: min 10545 median 23581 p95 40942 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 3305 median 11700 p95 26306 us, 30 runs
+restore 512 MiB firecracker: min 6769 median 15270 p95 22749 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 5012 median 12493 p95 24461 us, 30 runs
+restore 512 MiB firecracker: min 14844 median 26976 p95 37613 us, 30 runs
+round 6
+a bare loop
+restore 128 MiB bloodvm: min 2299 median 8796 p95 18352 us, 30 runs
+restore 128 MiB firecracker: min 3339 median 10730 p95 22549 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 2953 median 12111 p95 21951 us, 30 runs
+restore 128 MiB firecracker: min 15270 median 26495 p95 40278 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 3464 median 9695 p95 21563 us, 30 runs
+restore 512 MiB firecracker: min 4668 median 11821 p95 20570 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 12864 median 24613 p95 33473 us, 30 runs
+restore 512 MiB firecracker: min 13647 median 26711 p95 44848 us, 30 runs
+round 7
+a bare loop
+restore 128 MiB bloodvm: min 4095 median 11597 p95 22196 us, 30 runs
+restore 128 MiB firecracker: min 4295 median 12265 p95 16976 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 3356 median 12032 p95 18090 us, 30 runs
+restore 128 MiB firecracker: min 16859 median 29490 p95 42734 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 2905 median 11093 p95 21018 us, 30 runs
+restore 512 MiB firecracker: min 6674 median 12316 p95 19659 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 12092 median 23038 p95 40152 us, 30 runs
+restore 512 MiB firecracker: min 6926 median 15568 p95 30732 us, 30 runs
+round 8
+a bare loop
+restore 128 MiB bloodvm: min 2732 median 8624 p95 21700 us, 30 runs
+restore 128 MiB firecracker: min 2859 median 11343 p95 33483 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 12238 median 24149 p95 38709 us, 30 runs
+restore 128 MiB firecracker: min 7024 median 13524 p95 32229 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 3521 median 9074 p95 26449 us, 30 runs
+restore 512 MiB firecracker: min 5179 median 11995 p95 21292 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 11316 median 23580 p95 37272 us, 30 runs
+restore 512 MiB firecracker: min 18182 median 28808 p95 40562 us, 30 runs
+round 9
+a bare loop
+restore 128 MiB bloodvm: min 3277 median 9721 p95 23222 us, 30 runs
+restore 128 MiB firecracker: min 3961 median 12407 p95 25244 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 14666 median 19820 p95 38228 us, 30 runs
+restore 128 MiB firecracker: min 15003 median 27318 p95 37048 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 4169 median 9995 p95 17036 us, 30 runs
+restore 512 MiB firecracker: min 3611 median 10763 p95 22160 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 13495 median 23225 p95 39046 us, 30 runs
+restore 512 MiB firecracker: min 5390 median 17867 p95 32637 us, 30 runs
+round 10
+a bare loop
+restore 128 MiB bloodvm: min 3590 median 10456 p95 23268 us, 30 runs
+restore 128 MiB firecracker: min 6004 median 12808 p95 20668 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 16645 median 25008 p95 42262 us, 30 runs
+restore 128 MiB firecracker: min 9075 median 18433 p95 39190 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 3060 median 13622 p95 27319 us, 30 runs
+restore 512 MiB firecracker: min 6097 median 16888 p95 37328 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 17532 median 27974 p95 47704 us, 30 runs
+restore 512 MiB firecracker: min 19377 median 34650 p95 45866 us, 30 runs
+round 11
+a bare loop
+restore 128 MiB bloodvm: min 4199 median 10755 p95 19020 us, 30 runs
+restore 128 MiB firecracker: min 7080 median 13676 p95 29176 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 14543 median 24134 p95 32896 us, 30 runs
+restore 128 MiB firecracker: min 20213 median 30385 p95 49626 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 3111 median 8659 p95 22438 us, 30 runs
+restore 512 MiB firecracker: min 4047 median 12113 p95 23299 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 8099 median 16537 p95 29275 us, 30 runs
+restore 512 MiB firecracker: min 15883 median 26323 p95 36093 us, 30 runs
+round 12
+a bare loop
+restore 128 MiB bloodvm: min 4596 median 9820 p95 20903 us, 30 runs
+restore 128 MiB firecracker: min 5892 median 11358 p95 21274 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 12687 median 20843 p95 38293 us, 30 runs
+restore 128 MiB firecracker: min 11651 median 17886 p95 33509 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 3094 median 9046 p95 16492 us, 30 runs
+restore 512 MiB firecracker: min 3301 median 11487 p95 22219 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 13759 median 22545 p95 39985 us, 30 runs
+restore 512 MiB firecracker: min 4820 median 12960 p95 31683 us, 30 runs
+round 13
+a bare loop
+restore 128 MiB bloodvm: min 2314 median 10556 p95 17676 us, 30 runs
+restore 128 MiB firecracker: min 5723 median 11116 p95 26287 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 13922 median 22904 p95 34424 us, 30 runs
+restore 128 MiB firecracker: min 4710 median 10133 p95 26651 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 4161 median 8382 p95 14414 us, 30 runs
+restore 512 MiB firecracker: min 4036 median 11850 p95 21334 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 12076 median 22383 p95 33227 us, 30 runs
+restore 512 MiB firecracker: min 14991 median 23695 p95 38419 us, 30 runs
+round 14
+a bare loop
+restore 128 MiB bloodvm: min 3282 median 8839 p95 15664 us, 30 runs
+restore 128 MiB firecracker: min 2288 median 9575 p95 23420 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 11087 median 20473 p95 30466 us, 30 runs
+restore 128 MiB firecracker: min 11738 median 26501 p95 35849 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 1906 median 9697 p95 14348 us, 30 runs
+restore 512 MiB firecracker: min 3471 median 12896 p95 25876 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 13284 median 22026 p95 35793 us, 30 runs
+restore 512 MiB firecracker: min 3706 median 11841 p95 21001 us, 30 runs
+round 15
+a bare loop
+restore 128 MiB bloodvm: min 3855 median 10057 p95 14444 us, 30 runs
+restore 128 MiB firecracker: min 2840 median 10976 p95 24703 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 9964 median 21394 p95 31385 us, 30 runs
+restore 128 MiB firecracker: min 12887 median 25671 p95 55209 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 3017 median 7678 p95 18508 us, 30 runs
+restore 512 MiB firecracker: min 3791 median 12788 p95 28155 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 11033 median 23768 p95 29714 us, 30 runs
+restore 512 MiB firecracker: min 14894 median 24228 p95 39754 us, 30 runs
+round 16
+a bare loop
+restore 128 MiB bloodvm: min 4486 median 8435 p95 17020 us, 30 runs
+restore 128 MiB firecracker: min 2433 median 9574 p95 17590 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 4303 median 10183 p95 17044 us, 30 runs
+restore 128 MiB firecracker: min 15810 median 23775 p95 37159 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 4115 median 10790 p95 18406 us, 30 runs
+restore 512 MiB firecracker: min 2389 median 12241 p95 36965 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 12812 median 22399 p95 30505 us, 30 runs
+restore 512 MiB firecracker: min 14033 median 21508 p95 34400 us, 30 runs
+round 17
+a bare loop
+restore 128 MiB bloodvm: min 4334 median 9578 p95 22474 us, 30 runs
+restore 128 MiB firecracker: min 4931 median 12007 p95 24051 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 13524 median 21047 p95 32926 us, 30 runs
+restore 128 MiB firecracker: min 16283 median 23440 p95 42294 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 2544 median 9149 p95 16156 us, 30 runs
+restore 512 MiB firecracker: min 4525 median 12805 p95 21214 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 12917 median 26834 p95 46818 us, 30 runs
+restore 512 MiB firecracker: min 11715 median 31051 p95 50135 us, 30 runs
+round 18
+a bare loop
+restore 128 MiB bloodvm: min 2591 median 8839 p95 16272 us, 30 runs
+restore 128 MiB firecracker: min 3447 median 12597 p95 24660 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 9607 median 20233 p95 36127 us, 30 runs
+restore 128 MiB firecracker: min 16113 median 29249 p95 40746 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 3520 median 11907 p95 28680 us, 30 runs
+restore 512 MiB firecracker: min 3224 median 11070 p95 27712 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 15991 median 23221 p95 36637 us, 30 runs
+restore 512 MiB firecracker: min 15474 median 26284 p95 40808 us, 30 runs

@@ -1,0 +1,17 @@
+Linux 7.0.0-44-generic x86_64, 4 CPUs, AMD EPYC 9355P 32-Core Processor
+Firecracker v1.19.0, BloodVM v0.1.0 (Firecracker API v1.19.0)
+configured 50 ms before InstanceStart | bloodvm | min 592 median 826 p95 2421 us, 40 of 40 runs ok
+launched, configured and started at once | bloodvm | min 11788 median 15376 p95 23400 us, 40 of 40 runs ok
+configured 50 ms before InstanceStart | firecracker | min 11053 median 13245 p95 17494 us, 40 of 40 runs ok
+launched, configured and started at once | firecracker | min 11559 median 14541 p95 19724 us, 40 of 40 runs ok
+configured 50 ms before InstanceStart | bloodvm | min 470 median 664 p95 1081 us, 40 of 40 runs ok
+launched, configured and started at once | bloodvm | min 11593 median 13406 p95 17812 us, 40 of 40 runs ok
+configured 50 ms before InstanceStart | firecracker | min 11131 median 13495 p95 18393 us, 40 of 40 runs ok
+launched, configured and started at once | firecracker | min 10803 median 13892 p95 18326 us, 40 of 40 runs ok
+configured 50 ms before InstanceStart | bloodvm | min 517 median 781 p95 3825 us, 40 of 40 runs ok
+launched, configured and started at once | bloodvm | min 11735 median 14672 p95 20196 us, 40 of 40 runs ok
+configured 50 ms before InstanceStart | firecracker | min 11940 median 16912 p95 23007 us, 40 of 40 runs ok
+launched, configured and started at once | firecracker | min 12274 median 17721 p95 21408 us, 40 of 40 runs ok
+
+configured 50 ms before InstanceStart: BloodVM 0.78 ms, Firecracker 13.49 ms, 17.3x
+launched, configured and started at once: BloodVM 14.67 ms, Firecracker 14.54 ms, 1.0x
