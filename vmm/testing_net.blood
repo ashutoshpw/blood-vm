@@ -1,0 +1,70 @@
+/// A fake wire, a clock that moves by hand, and the driver's side of a queue.
+namespace vmm.testing
+
+pub shareable service Time { fn advance(ns: u64) -> () }
+pub layer Clock.Manual(): vmm.Clock, Time {
+    let at: std.sync.Mutex<u64> = start_of_time()
+    fn now() -> u64 { at.with { mut t => t } }
+    fn advance(ns: u64) -> () { at.with { mut t => t += ns } }
+}
+priv fn start_of_time() -> std.sync.Mutex<u64> { std.sync.Mutex.new(1_000_000_000) }
+
+/// The far end of `vmm.Tap.Wire`.
+pub shareable service Wire {
+    /// Puts a frame, vnet header included, where the device will receive it.
+    fn deliver(frame: [u8]) -> ()
+    /// Every frame the device sent.
+    fn sent() -> Vec<Vec<u8>>
+}
+pub layer Tap.Wire(): vmm.Tap, Wire needs { vmm.Ram } {
+    let inbound: std.sync.Mutex<std.VecDeque<Vec<u8>>> = no_frames()
+    let outbound: std.sync.Mutex<Vec<Vec<u8>>> = nothing_sent()
+    fn send(_tap: vmm.TapId, frame: [vmm.virtio.Segment]) -> () fails { vmm.TapError } {
+        let data = on_ram(try vmm.virtio.gather(frame, std.u64.MAX))?
+        outbound.with { mut all => all.push(data.clone()) }
+    }
+    fn receive(_tap: vmm.TapId, into: [vmm.virtio.Segment]) -> u64 fails { vmm.TapError } {
+        let .Some(frame) = inbound.with { mut all => all.pop_front() } else { fail vmm.TapError.Empty }
+        on_ram(try vmm.virtio.scatter(into, 0, frame))?
+    }
+    fn set_offloads(_tap: vmm.TapId, _offloads: u32) -> () fails { vmm.TapError } {}
+    fn deliver(frame: [u8]) -> () { inbound.with { mut all => all.push_back(frame.to_vec()) } }
+    fn sent() -> Vec<Vec<u8>> { outbound.with { mut all => all.clone() } }
+}
+priv fn no_frames() -> std.sync.Mutex<std.VecDeque<Vec<u8>>> { std.sync.Mutex.new(std.VecDeque.new<Vec<u8>>()) }
+priv fn nothing_sent() -> std.sync.Mutex<Vec<Vec<u8>>> { let none: Vec<Vec<u8>> = [] ; std.sync.Mutex.new(move none) }
+priv fn on_ram<T>(move got: Result<T, vmm.BadAddress>) -> T fails { vmm.TapError } {
+    match move got { .Ok(v) => v, .Err(bad) => fail vmm.TapError.Address { bad } }
+}
+
+/// The driver's side of one queue of eight entries, laid out from `at` on.
+/// Each buffer it queues starts at the next free descriptor.
+pub struct Driver { pub at: u64, next: u16 = 0, queued: u16 = 0 }
+
+pub fn Driver.queue(d: Driver) -> vmm.virtio.Queue {
+    vmm.virtio.Queue { max_size: 8, size: 8, ready: true, desc: d.at, avail: d.at + 0x100, used: d.at + 0x200 }
+}
+
+/// Queues one chain. The first `readable` segments are the device's to read.
+pub fn Driver.offer(mut d: Driver, segments: [vmm.virtio.Segment], readable: u64) needs { vmm.Ram } fails { vmm.BadAddress } {
+    vmm.Ram.store16(d.at + 0x104 + (d.queued % 8).to_u64() * 2, d.next)?
+    for i in 0..segments.len() {
+        let slot = d.at + d.next.to_u64() * 16
+        d.next = (d.next + 1) % 8
+        let flags: u16 = (if i + 1 < segments.len() { 1 } else { 0 }) | (if i >= readable { 2 } else { 0 })
+        vmm.Ram.store32(slot, (segments[i].at & 0xffff_ffff).to_u32())?
+        vmm.Ram.store32(slot + 4, (segments[i].at >> 32).to_u32())?
+        vmm.Ram.store32(slot + 8, segments[i].len)?
+        vmm.Ram.store32(slot + 12, flags.to_u32() | d.next.to_u32() << 16)?
+    }
+    d.queued = d.queued.wrapping_add(1)
+    vmm.Ram.store16(d.at + 0x102, d.queued)?
+}
+
+/// How many used entries the device has shown.
+pub fn Driver.used_count(d: Driver) -> u16 needs { vmm.Ram } fails { vmm.BadAddress } { vmm.Ram.load16(d.at + 0x202)? }
+
+/// Used entry `i`: the chain's first descriptor and the bytes written.
+pub fn Driver.used(d: Driver, i: u64) -> (u32, u32) needs { vmm.Ram } fails { vmm.BadAddress } {
+    (vmm.Ram.load32(d.at + 0x204 + i * 8)?, vmm.Ram.load32(d.at + 0x208 + i * 8)?)
+}

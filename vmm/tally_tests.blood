@@ -1,0 +1,50 @@
+namespace vmm
+
+layer Disk.Flaky: Disk {
+    fn read(disk: DiskId, offset: u64, into: [virtio.Segment]) -> () fails { DiskError } { if offset > 0 { fail DiskError.Failed } }
+    fn write(disk: DiskId, offset: u64, from: [virtio.Segment]) -> () fails { DiskError } {}
+    fn flush(disk: DiskId) -> () fails { DiskError } {}
+}
+
+test "disk work is counted, failures apart" {
+    let disk = DiskId { id: 1 }
+    let part = [virtio.Segment { at: 0, len: 512 }, virtio.Segment { at: 4096, len: 512 }]
+    provide { Disk.Flaky, Disk.Counted() } {
+        Disk.read(disk, 0, part)?
+        assert (try Disk.read(disk, 512, part)) is .Err(_)
+        Disk.write(disk, 0, part)?
+        Disk.flush(disk)?
+        let t = DiskCount.tally()
+        assert t.reads == 1 && t.read_bytes == 1024 && t.writes == 1 && t.write_bytes == 1024 && t.flushes == 1 && t.fails == 1
+    }
+}
+
+layer Tap.Two: Tap {
+    fn send(tap: TapId, frame: [virtio.Segment]) -> () fails { TapError } { if tap.id == 2 { fail TapError.Failed } }
+    fn receive(tap: TapId, into: [virtio.Segment]) -> u64 fails { TapError } { if tap.id == 2 { fail TapError.Empty } else { 60 } }
+    fn set_offloads(tap: TapId, offloads: u32) -> () fails { TapError } {}
+}
+
+test "frames are counted, but not a tap that has none" {
+    let frame = [virtio.Segment { at: 0, len: 100 }]
+    provide { Tap.Two, Tap.Counted() } {
+        Tap.send(TapId { id: 1 }, frame)?
+        assert (try Tap.send(TapId { id: 2 }, frame)) is .Err(.Failed)
+        assert Tap.receive(TapId { id: 1 }, frame)? == 60
+        assert (try Tap.receive(TapId { id: 2 }, frame)) is .Err(.Empty)
+        assert TapCount.tally() == NetTally { sent: 1, sent_bytes: 100, send_fails: 1, received: 1, received_bytes: 60 }
+    }
+}
+
+layer Random.Dry: Random {
+    fn fill(into: [virtio.Segment]) -> () fails { BadAddress, NoRandom } { if virtio.total(into) > 100 { fail NoRandom {} } }
+}
+
+test "random bytes the host doesn't have are counted as failures" {
+    provide { Random.Dry, Random.Counted() } {
+        Random.fill([virtio.Segment { at: 0, len: 100 }])?
+        let refused = try { Random.fill([virtio.Segment { at: 0, len: 101 }])?; false } catch { NoRandom {} => true, BadAddress { .. } => false }
+        assert refused
+        assert RandomCount.tally() == RandomTally { bytes: 100, fails: 1, host_fails: 1 }
+    }
+}

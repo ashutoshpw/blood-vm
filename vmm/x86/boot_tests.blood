@@ -1,0 +1,69 @@
+namespace vmm.x86
+
+test "segments as KVM wants them" {
+    // As Firecracker's tests have them.
+    assert gdt(.Linux64) == [0, 0xaf_9b00_0000_ffff, 0xcf_9300_0000_ffff, 0x8f_8b00_0000_ffff]
+    assert gdt(.Pvh) == [0, 0xcf_9b00_0000_ffff, 0xcf_9300_0000_ffff, 0x00_8b00_0000_0067]
+    // Base; limit, selector, type, present; DPL, DB, S, L, G, AVL, unusable.
+    let code = std.bytes.Bytes.new()
+    for w in segment(gdt(.Linux64)[1], 1) { code.push_u64_le(w) }
+    assert code.into_vec() == b"\0\0\0\0\0\0\0\0\xff\xff\xff\xff\x08\0\x0b\x01\0\0\x01\x01\x01\0\0\0"
+    let tss = std.bytes.Bytes.new()
+    for w in segment(gdt(.Pvh)[3], 3) { tss.push_u64_le(w) }
+    assert tss.into_vec() == b"\0\0\0\0\0\0\0\0\x67\0\0\0\x18\0\x0b\x01\0\0\0\0\0\0\0\0"
+}
+
+test "each protocol's control registers" {
+    let long: [u64; 39] = [0; 39]
+    long[SREGS_CR0] = 0x6000_0010
+    enter_protocol(mut long, .Linux64)
+    assert long[SREGS_CR0] == 0xe000_0011 && long[SREGS_CR3] == PML4
+    assert long[SREGS_CR4] == 0x20 && long[SREGS_EFER] == 0x500
+    let pvh: [u64; 39] = [0; 39]
+    pvh[SREGS_CR0] = 0x6000_0010
+    enter_protocol(mut pvh, .Pvh)
+    assert pvh[SREGS_CR0] == 0x11 && pvh[SREGS_CR3] == 0 && pvh[SREGS_EFER] == 0
+}
+
+test "arguments go before init's" {
+    assert with_arg("a=1", "b") == "a=1 b"
+    assert with_arg("a=1 -- c", "b") == "a=1 b -- c"
+    assert virtio_arg(0) == "virtio_mmio.device=4K@0xc0001000:5"
+    assert virtio_arg(18) == "virtio_mmio.device=4K@0xc0013000:23"
+}
+
+priv fn described(command_line: str) -> Result<u64, CommandLineTooLong> needs { vmm.Ram } fails { vmm.BadAddress } {
+    let k = Kernel { entry: 0x100_0000, protocol: .Linux64, pieces: [], end: 0 }
+    let m = Machine { cpus: 1, ram_size: 4 << 30, command_line: command_line.clone() }
+    try { .Ok(m.describe(k)?) } catch {
+        CommandLineTooLong { limit } => .Err(CommandLineTooLong { limit })
+        vmm.BadAddress { at, len } => fail vmm.BadAddress { at, len }
+    }
+}
+
+test "the zero page has the memory map and the command line" {
+    provide { vmm.Ram.Memory(0, HIGH_MEMORY) } {
+        assert described("quiet")? is .Ok(ZERO_PAGE)
+        assert vmm.Ram.load32(COMMAND_LINE)? == std.bytes.load_u32_le(b"quie", 0)
+        assert vmm.Ram.load32(ZERO_PAGE + 0x228)? == COMMAND_LINE.to_u32()
+        assert vmm.Ram.load32(ZERO_PAGE + 0x238)? == 6
+        assert vmm.Ram.load16(ZERO_PAGE + 0x1e8)? == 5
+        // The last entry is the RAM above 4 GiB.
+        assert vmm.Ram.load32(ZERO_PAGE + 0x2d0 + 80 + 4)? == 1
+    }
+}
+
+test "the command line has a limit" {
+    provide { vmm.Ram.Memory(0, HIGH_MEMORY) } {
+        let line = std.text.from_utf8_lossy([0x78u8; 2047])
+        assert described(line)? is .Ok(_)
+        assert described("${line}x")? is .Err(_)
+    }
+}
+
+test "tiny memory is an error, not a trap" {
+    provide { vmm.Ram.Memory(0, 0x1000) } {
+        let failed: Option<Result<u64, CommandLineTooLong>> = try described("quiet")
+        assert failed is .None
+    }
+}

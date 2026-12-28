@@ -1,0 +1,88 @@
+/// Device models written to a snapshot's JSON and read back.
+namespace vmm
+
+priv fn through_json<T: std.Json>(x: T) -> T fails { std.json.Bad } { std.json.decode<T>(std.json.encode(x))? }
+
+test "a limiter goes on where it was on a host with another clock" {
+    provide { vmm.testing.Clock.Manual } {
+        let start = vmm.Clock.now()
+        let l = RateLimiter.new(.Some(vmm.config.RateLimiter { ops: .Some(vmm.config.TokenBucket { size: 10, refill_time: 1000 }) }), start)
+        for _ in 0..10 { assert l.take(1) }
+        assert !l.take(1)
+        // Half the refill passes before the snapshot, which another host loads
+        // when its clock says 77 s.
+        let saved = through_json(l.save(start + 40 * MS))?
+        assert saved.blocked_until == 60 * MS
+        let other = RateLimiter.restore(saved, 77_000 * MS)
+        assert other.blocked_until == 77_060 * MS
+        assert other.ops.budget == 0
+        assert other.ops.counted == 77_000 * MS - 40 * MS
+    }
+}
+
+test "a limiter without limits stays that way" {
+    provide { vmm.testing.Clock.Manual } {
+        let l = RateLimiter.restore(through_json(RateLimiter.none().save(5))?, 9)
+        assert l.take(1 << 40)
+        assert l.blocked_until == 0
+    }
+}
+
+test "hotplugged blocks are plugged into the new machine" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.testing.Notes.Host() } {
+        let options = vmm.hotplug.Config { total_size_mib: 512 }
+        let at: u64 = 1 << 39
+        let saved = std.json.decode<vmm.hotplug.Saved>(r#"{"usable":268435456,"requested":268435456,"plugged":[{"first":62,"end":66},{"first":70,"end":71}]}"#)?
+        let (_, h) = vmm.hotplug.Hotplug.new(options, at, 9)
+        h.restore(saved)?
+        assert vmm.testing.Notes.asked() == [.Attach { at }, .Attach { at: at + (128 << 20) }]
+        assert h.status().plugged_size_mib == 10
+        assert h.status().requested_size_mib == 256
+        assert std.json.encode(h.save()) == std.json.encode(saved)
+        for bad in [
+            r#"{"usable":0,"requested":0,"plugged":[{"first":0,"end":257}]}"#
+            r#"{"usable":0,"requested":0,"plugged":[{"first":2,"end":1}]}"#
+            r#"{"usable":1073741824,"requested":0,"plugged":[]}"#
+            r#"{"usable":0,"requested":3,"plugged":[]}"#
+        ] {
+            let (_, fresh) = vmm.hotplug.Hotplug.new(options, at, 9)
+            assert (try fresh.restore(std.json.decode<vmm.hotplug.Saved>(bad)?)) is .Err(_)
+        }
+    }
+}
+
+test "the balloon keeps its size, statistics and interval" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.testing.Notes.Host() } {
+        let options = vmm.balloon.Config { amount_mib: 1, deflate_on_oom: true, stats_polling_interval_s: 1 }
+        let (d, b) = vmm.balloon.Balloon.new(options, 128, 9)?
+        let _ = vmm.testing.start(mut d, d.features)
+        b.resize(mut d, 5, 128)?
+        b.set_interval(mut d, 7)?
+        let event = d.store(0x104, 4, 512)
+        b.handle(mut d, event)
+        let (_, copy) = vmm.balloon.Balloon.new(options, 128, 9)?
+        copy.restore(through_json(b)?)?
+        assert copy.statistics()? == b.statistics()?
+        assert copy.statistics()?.actual_mib == 2 && copy.statistics()?.target_mib == 5
+        assert copy.interval() == 7
+        let (_, plain) = vmm.balloon.Balloon.new(vmm.balloon.Config { amount_mib: 1, deflate_on_oom: true }, 128, 9)?
+        assert (try plain.restore(b)) is .Err(_)
+    }
+}
+
+test "the clock and the power button keep what the guest set" {
+    provide { vmm.testing.Irq.Count() } {
+        let r = vmm.rtc.Rtc.new()
+        r.store(0x08, 4, 5000, 1000)
+        assert through_json(r)?.load(0, 4, 1010) == 5010
+        let g = vmm.gpio.Gpio.new()
+        g.store(0x408, 4, 1, 9)
+        g.store(0x410, 4, 1, 9)
+        g.press_power(9)?
+        let copy = through_json(g)?
+        // The press still waits for the guest to see it.
+        assert copy.load(0x418, 4, 9) == 1
+        assert copy.load(0x4, 4, 9) == 1
+        assert copy.load(0x4, 4, 9) == 0
+    }
+}

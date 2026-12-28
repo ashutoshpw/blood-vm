@@ -1,0 +1,131 @@
+namespace vmm
+
+const START: u64 = 1_000_000_000
+
+priv fn limit(size: u64, burst: u64, refill_ms: u64) -> Option<vmm.config.TokenBucket> {
+    .Some(vmm.config.TokenBucket { size, one_time_burst: .Some(burst), refill_time: refill_ms })
+}
+priv fn bytes_only(size: u64, burst: u64, refill_ms: u64) -> RateLimiter {
+    RateLimiter.new(.Some(vmm.config.RateLimiter { bandwidth: limit(size, burst, refill_ms) }), START)
+}
+
+test "no limiter never blocks" {
+    provide { vmm.testing.Clock.Manual } {
+        let l = RateLimiter.new(.None, START)
+        for _ in 0..1000 { assert l.take(u64.MAX) }
+        assert l.blocked_until == 0
+    }
+}
+
+test "a size or refill time of zero, or one past the clock's range, means no limit" {
+    provide { vmm.testing.Clock.Manual } {
+        for (size, refill) in [(0u64, 100u64), (100, 0), (100, u64.MAX)] {
+            let l = bytes_only(size, 0, refill)
+            assert l.take(1 << 40)
+            assert l.take(1 << 40)
+        }
+    }
+}
+
+test "an empty bucket blocks for 100 ms and refills with time" {
+    provide { vmm.testing.Clock.Manual } {
+        let l = bytes_only(1000, 0, 1000)
+        assert l.take(1000)
+        assert !l.take(1)
+        assert l.blocked_until == START + RETRY
+        vmm.testing.Time.advance(RETRY - 1)
+        assert l.is_blocked()
+        vmm.testing.Time.advance(1)
+        assert !l.is_blocked()
+        // A tenth of the refill time brings a tenth of the bucket.
+        assert l.take(100)
+        assert !l.take(1)
+    }
+}
+
+test "refilling keeps the fraction of a token for later" {
+    let b = bucket(limit(3, 0, 1), 0)
+    b.budget = 0
+    // One token takes a third of a millisecond.
+    top_up(mut b, 333_333)
+    assert b.budget == 0
+    top_up(mut b, 500_000)
+    assert b.budget == 1
+    top_up(mut b, 666_668)
+    assert b.budget == 2
+    // A clock read on another thread may be a little behind.
+    top_up(mut b, 1000)
+    assert b.budget == 2
+    top_up(mut b, u64.MAX)
+    assert b.budget == 3
+}
+
+test "the one-time burst is spent first and never comes back" {
+    provide { vmm.testing.Clock.Manual } {
+        let l = bytes_only(100, 50, 100)
+        assert l.take(50)
+        assert l.take(100)
+        assert !l.take(1)
+        vmm.testing.Time.advance(1000 * MS)
+        assert l.take(100)
+        assert !l.take(1)
+    }
+}
+
+test "a request larger than the bucket passes and is paid back" {
+    provide { vmm.testing.Clock.Manual } {
+        let l = bytes_only(100, 0, 100)
+        assert l.take(300)
+        // 200 tokens at one per millisecond.
+        assert l.blocked_until == START + 200 * MS
+        assert !l.take(1)
+        vmm.testing.Time.advance(200 * MS)
+        assert l.take(100)
+    }
+}
+
+test "running out of bytes gives the operation back" {
+    provide { vmm.testing.Clock.Manual } {
+        let l = RateLimiter.new(.Some(vmm.config.RateLimiter { bandwidth: limit(100, 0, 1000), ops: limit(2, 0, 1_000_000) }), START)
+        assert l.take(100)
+        assert !l.take(50)
+        assert l.ops.budget == 1
+        vmm.testing.Time.advance(500 * MS)
+        assert l.take(50)
+        assert l.ops.budget == 0
+        assert !l.take(0)
+    }
+}
+
+test "give_back undoes a take but never overfills" {
+    provide { vmm.testing.Clock.Manual } {
+        let l = bytes_only(100, 0, 1000)
+        assert l.take(100)
+        l.give_back(100)
+        assert l.take(100)
+        l.give_back(1000)
+        assert l.bandwidth.budget == 100
+    }
+}
+
+test "update replaces only the buckets it names, and zero lifts a limit" {
+    provide { vmm.testing.Clock.Manual } {
+        let l = RateLimiter.new(.Some(vmm.config.RateLimiter { bandwidth: limit(10, 0, 100), ops: limit(5, 0, 100) }), START)
+        l.update(vmm.config.RateLimiter { bandwidth: limit(0, 0, 0) }, START)
+        assert l.bandwidth.size == 0 && l.ops.size == 5
+        l.update(vmm.config.RateLimiter { ops: limit(7, 0, 100) }, START)
+        assert l.ops.budget == 7
+    }
+}
+
+test "extreme sizes don't overflow" {
+    provide { vmm.testing.Clock.Manual } {
+        let l = bytes_only(1, 0, u64.MAX / MS)
+        assert l.take(u64.MAX)
+        assert l.blocked_until == u64.MAX
+        let big = bytes_only(u64.MAX, u64.MAX, 1)
+        assert big.take(u64.MAX) && big.take(u64.MAX)
+        vmm.testing.Time.advance(MS / 2)
+        assert big.take(u64.MAX / 4)
+    }
+}

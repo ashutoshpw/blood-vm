@@ -1,0 +1,129 @@
+namespace vmm.x86
+
+priv fn text_leaf(function: u32, text: [u8]) -> Leaf {
+    Leaf {
+        function
+        eax: std.bytes.load_u32_le(text, 0), ebx: std.bytes.load_u32_le(text, 4)
+        ecx: std.bytes.load_u32_le(text, 8), edx: std.bytes.load_u32_le(text, 12)
+    }
+}
+
+/// What KVM might report, with every feature bit set.
+priv fn host_table(intel: bool) -> Cpuid {
+    let all = u32.MAX
+    let c = Cpuid { leaves: [
+        Leaf { function: 1, eax: 0x306c3, ebx: 0xff, ecx: all, edx: all }
+        Leaf { function: 7, flags: 1, ecx: all, edx: all }
+        Leaf { function: 0xb, flags: 1 }
+        Leaf { function: 0x8000_0001, ecx: all, edx: all }
+        text_leaf(0x8000_0002, b"Intel(R) Xeon(R)")
+        text_leaf(0x8000_0003, b" Platinum 8275CL")
+        text_leaf(0x8000_0004, b" CPU @ 3.00GHz\0\0")
+        Leaf { function: 0x8000_0005 }
+        Leaf { function: 0x8000_0006, edx: all }
+        Leaf { function: 0x8000_0008, ecx: all }
+    ] }
+    if intel {
+        c.leaves.push(Leaf { function: 0, eax: 0x1f, ebx: 0x756e_6547, ecx: 0x6c65_746e, edx: 0x4965_6e69 })
+        // Level 1 data, level 3, and the empty leaf that ends the list.
+        c.leaves.push(Leaf { function: 4, index: 0, flags: 1, eax: 0xffff_c121, ebx: 1 })
+        c.leaves.push(Leaf { function: 4, index: 1, flags: 1, eax: 0xffff_c163, ebx: 1 })
+        c.leaves.push(Leaf { function: 4, index: 2, flags: 1 })
+        c.leaves.push(Leaf { function: 6, eax: 7, ecx: 9 })
+        c.leaves.push(Leaf { function: 0xa, eax: 0x0730_0404, edx: 0x603 })
+        c.leaves.push(Leaf { function: 0x1f, flags: 1 })
+    } else {
+        c.leaves.push(Leaf { function: 0, eax: 0x10, ebx: 0x6874_7541, ecx: 0x444d_4163, edx: 0x6974_6e65 })
+        c.leaves.push(Leaf { function: 0x8000_000a, eax: 1, ebx: 8, edx: 1 })
+        c.leaves.push(Leaf { function: 0x8000_001d, index: 0, flags: 1, eax: 0x121 })
+        c.leaves.push(Leaf { function: 0x8000_001d, index: 3, flags: 1, eax: 0x163 })
+        c.leaves.push(Leaf { function: 0x8000_0022, eax: 1, ebx: 6 })
+    }
+    c
+}
+
+priv fn Cpuid.at(c: Cpuid, function: u32, index: u32) -> Leaf fails { CpuidError } {
+    for l in c.leaves { if l.function == function && l.index == index { return l } }
+    fail CpuidError.MissingLeaf { function }
+}
+
+test "the table survives KVM's layout" {
+    let c = host_table(true)
+    assert Cpuid.from_words(c.to_words()).leaves == c.leaves
+    // A count larger than the table is not believed.
+    assert Cpuid.from_words([9, 1, 2, 3, 4, 5]).leaves.len() == 1
+}
+
+test "features that every guest sees" {
+    let c = host_table(true)
+    c.adjust(2, 3, false)?
+    let one = c.at(1, 0)?
+    assert one.ebx == 0x0204_08ff
+    assert one.ecx == u32.MAX & ~(1 << 5 | 1 << 15)
+    assert one.edx >> 28 & 1 == 1
+    assert c.at(0x8000_0001, 0)?.ecx >> 2 & 1 == 0
+    assert c.at(0x8000_0006, 0)?.edx == 0xfffc_ffff
+    let alone = host_table(true)
+    alone.adjust(0, 1, true)?
+    assert alone.at(1, 0)?.edx >> 28 & 1 == 0
+}
+
+test "Intel: topology, caches and brand" {
+    let c = host_table(true)
+    c.adjust(3, 4, true)?
+    // One bit of thread ID and two threads a core, then five bits and four threads.
+    assert c.at(0xb, 0)? == Leaf { function: 0xb, index: 0, flags: 1, eax: 1, ebx: 2, ecx: 0x100, edx: 3 }
+    assert c.at(0xb, 1)? == Leaf { function: 0xb, index: 1, flags: 1, eax: 5, ebx: 4, ecx: 0x201, edx: 3 }
+    assert c.at(0x1f, 1)? == Leaf { function: 0x1f, ..c.at(0xb, 1)? }
+    // Two threads share the first level and four the last; two cores.
+    assert c.at(4, 0)?.eax == 0x0400_4121
+    assert c.at(4, 1)?.eax == 0x0400_c163
+    assert c.at(4, 2)?.eax == 0
+    assert c.at(6, 0)?.eax == 5 && c.at(6, 0)?.ecx == 1
+    assert c.at(7, 0)?.ebx == 0x2040 && c.at(7, 0)?.ecx == ~(1 << 5)
+    assert c.at(0xa, 0)?.eax == 0 && c.at(0xa, 0)?.edx == 0
+    let name = brand(c)?
+    let expected = b"Intel(R) Xeon(R) Processor @ 3.00GHz"
+    assert name[0..expected.len()].to_vec() == expected && name[expected.len()] == 0
+}
+
+test "Intel names without a frequency" {
+    let plain = b"Intel(R) Xeon(R) Processor".to_vec()
+    assert intel_brand(std.bytes.Bytes.zeroed(48).view_of()) == plain
+    assert intel_brand(b"GHz                                             ") == plain
+    assert intel_brand(b"                                             GHz") == b"Intel(R) Xeon(R) Processor @ GHz"
+    // The padding leaves no room for it.
+    assert intel_brand(b"Intel(R) Xeon(R) E5 CPU @ 2.50GHz\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0") == plain
+    assert intel_brand(b"xx 9999999999999999999999999999999999999999999GHz") == plain
+}
+
+test "AMD: topology, caches and brand" {
+    let c = host_table(false)
+    c.adjust(3, 4, true)?
+    assert c.at(7, 0)?.edx == ~(1 << 29)
+    assert c.at(0x8000_0001, 0)?.ecx == ~(1 << 2 | 1 << 23 | 1 << 24 | 1 << 28)
+    assert c.at(0x8000_0008, 0)?.ecx == 0xffff_7f03
+    assert c.at(0x8000_000a, 0)? == Leaf { function: 0x8000_000a }
+    assert c.at(0x8000_0022, 0)? == Leaf { function: 0x8000_0022 }
+    assert c.at(0x8000_001d, 0)?.eax == 0x4121 && c.at(0x8000_001d, 3)?.eax == 0xc163
+    // vCPU 3 is a thread of core 1, which has two.
+    assert c.at(0x8000_001e, 0)? == Leaf { function: 0x8000_001e, eax: 3, ebx: 0x101 }
+    assert brand(c)?[0..9].to_vec() == b"AMD EPYC\0"
+}
+
+test "other vendors and missing leaves are refused" {
+    let c = host_table(true)
+    for i in 0..c.leaves.len() { if c.leaves[i].function == 0 { c.leaves[i].ebx = 0 } }
+    assert (try c.adjust(0, 1, false)) is .Err(.UnknownVendor)
+    let short = Cpuid { leaves: host_table(true).leaves[1..].to_vec() }
+    assert (try short.adjust(0, 1, false)) is .Err(.MissingLeaf { function: 1 })
+}
+
+test "MSRs, FPU and local APIC" {
+    let msrs = boot_msrs()
+    assert msrs.len() == 1 + 2 * msrs[0]
+    let lapic: [u64; 128] = [0; 128]
+    lapic[LVT_LINT0] = 0x1_0000
+    wire_lapic(mut lapic)
+    assert lapic[LVT_LINT0] == 0x1_0700 && lapic[LVT_LINT1] == 0x400
+}

@@ -1,0 +1,73 @@
+namespace vmm.config
+
+priv fn nic(id: str, mac: Option<str>) -> NetworkInterface {
+    NetworkInterface { iface_id: id.clone(), host_dev_name: "tap0", guest_mac: mac.clone() }
+}
+priv fn net_drive(id: str, root: bool) -> Drive { Drive { drive_id: id.clone(), is_root_device: root } }
+priv fn nic_ids(all: [NetworkInterface]) -> str { std.text.join([n.iface_id.clone() for n in all], ",") }
+priv fn drive_ids(all: [Drive]) -> str { std.text.join([d.drive_id.clone() for d in all], ",") }
+
+test "a MAC address is six pairs of hex digits" {
+    assert parse_mac("06:00:AC:10:00:0f")? == [6, 0, 0xac, 0x10, 0, 15]
+    for bad in ["", "06:00:ac:10:00", "06:00:ac:10:00:0", "06-00-ac-10-00-02", "0g:00:ac:10:00:02", "06:00:ac:10:00:02:"] {
+        assert (try parse_mac(bad)) is .Err(.BadMac { .. })
+    }
+}
+
+test "an interface replaces the one with its ID, and MAC addresses must differ" {
+    let all: Vec<NetworkInterface> = []
+    add_interface(mut all, nic("a", .Some("06:00:00:00:00:01")))?
+    add_interface(mut all, nic("b", .Some("06:00:00:00:00:02")))?
+    add_interface(mut all, nic("c", .None))?
+    add_interface(mut all, nic("a", .Some("06:00:00:00:00:01")))?
+    // Firecracker's order after a replacement.
+    assert nic_ids(all) == "c,b,a"
+    assert (try add_interface(mut all, nic("d", .Some("06:00:00:00:00:02")))) is .Err(.MacInUse { .. })
+    assert all.len() == 3
+}
+
+test "the MTU has bounds" {
+    let all: Vec<NetworkInterface> = []
+    for bad in [0u64, 67, 65536] {
+        assert (try add_interface(mut all, NetworkInterface { mtu: .Some(bad), ..nic("a", .None) })) is .Err(.BadMtu { .. })
+    }
+    for good in [68u64, 1500, 65535] { add_interface(mut all, NetworkInterface { mtu: .Some(good), ..nic("a", .None) })? }
+}
+
+test "the root drive comes first and is unique" {
+    let all: Vec<Drive> = []
+    for (id, root) in [("a", false), ("b", false), ("root", true)] { add_drive(mut all, net_drive(id, root))? }
+    assert drive_ids(all) == "root,a,b"
+    assert (try add_drive(mut all, net_drive("other", true))) is .Err(.SecondRoot)
+    add_drive(mut all, net_drive("root", true))?
+    add_drive(mut all, net_drive("a", false))?
+    assert drive_ids(all) == "root,a,b"
+    // The old root may give way first.
+    add_drive(mut all, net_drive("root", false))?
+    add_drive(mut all, net_drive("b", true))?
+    assert drive_ids(all) == "b,a,root"
+}
+
+test "the root argument names a partition or the first disk" {
+    assert net_drive("a", true).root_args() == "root=/dev/vda rw"
+    assert Drive { partuuid: .Some("0eaa91a0-01"), is_read_only: .Some(true), ..drive("a", true) }.root_args() == "root=PARTUUID=0eaa91a0-01 ro"
+}
+
+test "interfaces and limits parse from Firecracker's JSON" {
+    let c = std.json.decode<Config>(r#"{"drives": [], "boot-source": {"kernel_image_path": "k"},
+        "entropy": {"rate_limiter": {"ops": {"size": 5, "refill_time": 10}}},
+        "network-interfaces": [{"iface_id": "eth0", "host_dev_name": "tap0", "mtu": 1400,
+            "rx_rate_limiter": {"bandwidth": {"size": 1000, "one_time_burst": 20, "refill_time": 100}}}]}"#)?
+    let .Some(rx) = c.network[0].rx_rate_limiter else { assert false; return }
+    assert rx.bandwidth is .Some(b) && b.size == 1000 && b.one_time_burst == .Some(20) && b.refill_time == 100
+    assert (try std.json.decode<NetworkInterface>(r#"{"iface_id": "a", "host_dev_name": "b", "speed": 1}"#)) is .Err(_)
+}
+
+test "a change of rate limits keeps what it leaves out and lifts what can't limit" {
+    let b = TokenBucket { size: 10, refill_time: 100 }
+    let none = TokenBucket { size: 0, refill_time: 0 }
+    assert updated(.None, .None) is .None
+    assert updated(.Some(RateLimiter { ops: .Some(b) }), .None) is .Some(l) && l.ops is .Some(_) && l.bandwidth is .None
+    assert updated(.Some(RateLimiter { ops: .Some(b) }), .Some(RateLimiter { bandwidth: .Some(b) })) is .Some(l) && l.ops is .Some(_) && l.bandwidth is .Some(_)
+    assert updated(.Some(RateLimiter { ops: .Some(b) }), .Some(RateLimiter { ops: .Some(none) })) is .None
+}

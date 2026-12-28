@@ -1,0 +1,217 @@
+namespace vmm.virtio
+
+const BASE: u64 = 0x8000_0000
+const SIZE: u64 = 0x1_0000
+const DESC: u64 = BASE
+const AVAIL: u64 = BASE + 0x1000
+const USED: u64 = BASE + 0x2000
+const DATA: u64 = BASE + 0x4000
+
+priv fn queue() -> Queue {
+    Queue { max_size: 8, size: 8, ready: true, desc: DESC, avail: AVAIL, used: USED }
+}
+
+priv fn describe(i: u64, at: u64, len: u32, flags: u16, next: u16) needs { vmm.Ram } fails { vmm.BadAddress } {
+    vmm.Ram.write(DESC + i * 16, words(at, len.to_u64() | flags.to_u64() << 32 | next.to_u64() << 48))?
+}
+
+priv fn words(a: u64, b: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(16)
+    out.put_u64_le(0, a)
+    out.put_u64_le(8, b)
+    out.into_vec()
+}
+
+/// Queues `head` as the driver's `n`th request.
+priv fn offer(n: u16, head: u16) needs { vmm.Ram } fails { vmm.BadAddress } {
+    vmm.Ram.store16(AVAIL + 4 + (n % 8).to_u64() * 2, head)?
+    vmm.Ram.store16(AVAIL + 2, n.wrapping_add(1))?
+}
+
+/// Pops a request that must be there.
+priv fn Queue.next(mut q: Queue) -> Chain needs { vmm.Ram } fails { Broken } {
+    match q.pop()? {
+        .Some(chain) => chain
+        .None => { assert false; Chain { head: 0, readable: [], writable: [] } }
+    }
+}
+
+priv fn popped(mut q: Queue) -> Result<Option<Chain>, Broken> needs { vmm.Ram } { try q.pop() }
+
+test "an empty queue has nothing to pop" {
+    provide { vmm.Ram.Memory(BASE, SIZE) } {
+        let q = queue()
+        assert q.pop()? is .None
+    }
+}
+
+test "pop splits a chain into what the device reads and writes" {
+    provide { vmm.Ram.Memory(BASE, SIZE) } {
+        let q = queue()
+        describe(3, DATA, 16, NEXT, 5)?
+        describe(5, DATA + 0x100, 512, NEXT | WRITE, 1)?
+        describe(1, DATA + 0x300, 1, WRITE, 0)?
+        offer(0, 3)?
+        let chain = q.next()?
+        assert chain.head == 3
+        assert chain.readable == [Segment { at: DATA, len: 16 }]
+        assert chain.writable == [Segment { at: DATA + 0x100, len: 512 }, Segment { at: DATA + 0x300, len: 1 }]
+        assert chain.writable_len() == 513
+        assert q.pop()? is .None
+    }
+}
+
+test "a chain that loops is refused" {
+    provide { vmm.Ram.Memory(BASE, SIZE) } {
+        let q = queue()
+        describe(0, DATA, 4, NEXT, 1)?
+        describe(1, DATA, 4, NEXT, 0)?
+        offer(0, 0)?
+        assert popped(mut q) is .Err(.Loop)
+    }
+}
+
+test "descriptor indexes past the queue are refused" {
+    provide { vmm.Ram.Memory(BASE, SIZE) } {
+        let q = queue()
+        offer(0, 8)?
+        assert popped(mut q) is .Err(.DescriptorIndex)
+        describe(0, DATA, 4, NEXT, 0xffff)?
+        offer(0, 0)?
+        assert popped(mut q) is .Err(.DescriptorIndex)
+    }
+}
+
+test "a readable buffer after a writable one is refused" {
+    provide { vmm.Ram.Memory(BASE, SIZE) } {
+        let q = queue()
+        describe(0, DATA, 4, NEXT | WRITE, 1)?
+        describe(1, DATA, 4, 0, 0)?
+        offer(0, 0)?
+        assert popped(mut q) is .Err(.Order)
+    }
+}
+
+test "an indirect descriptor is refused" {
+    provide { vmm.Ram.Memory(BASE, SIZE) } {
+        let q = queue()
+        describe(0, DATA, 16, INDIRECT, 0)?
+        offer(0, 0)?
+        assert popped(mut q) is .Err(.Indirect)
+    }
+}
+
+test "more pending requests than the queue holds is refused" {
+    provide { vmm.Ram.Memory(BASE, SIZE) } {
+        let q = queue()
+        vmm.Ram.store16(AVAIL + 2, 9)?
+        assert popped(mut q) is .Err(.AvailIndex)
+    }
+}
+
+test "rings outside guest memory are refused, even where the address wraps" {
+    provide { vmm.Ram.Memory(BASE, SIZE) } {
+        let q = queue()
+        q.avail = 0x1000
+        assert popped(mut q) is .Err(.Address { .. })
+        q.avail = u64.MAX - 1
+        assert popped(mut q) is .Err(.Address { .. })
+    }
+}
+
+test "indexes wrap at 65536" {
+    provide { vmm.Ram.Memory(BASE, SIZE) } {
+        let q = queue()
+        q.next_avail = 0xffff
+        q.next_used = 0xffff
+        describe(2, DATA, 4, 0, 0)?
+        offer(0xffff, 2)?
+        let chain = q.next()?
+        q.push(chain.head, 7)?
+        assert vmm.Ram.load16(USED + 2)? == 0
+        assert vmm.Ram.load32(USED + 4 + 7 * 8)? == 2
+        assert vmm.Ram.load32(USED + 8 + 7 * 8)? == 7
+        assert q.pop()? is .None
+    }
+}
+
+test "undo_pop hands the same request out again" {
+    provide { vmm.Ram.Memory(BASE, SIZE) } {
+        let q = queue()
+        describe(4, DATA, 4, 0, 0)?
+        offer(0, 4)?
+        assert q.pop()? is .Some(_)
+        q.undo_pop()
+        let again = q.next()?
+        assert again.head == 4
+    }
+}
+
+test "the driver can turn interrupts off" {
+    provide { vmm.Ram.Memory(BASE, SIZE) } {
+        let q = queue()
+        assert !q.should_interrupt()?
+        q.push(0, 0)?
+        assert q.should_interrupt()?
+        assert !q.should_interrupt()?
+        vmm.Ram.store16(AVAIL, AVAIL_NO_INTERRUPT)?
+        q.push(0, 0)?
+        assert !q.should_interrupt()?
+    }
+}
+
+test "with event indexes, an interrupt waits for the entry the driver named" {
+    provide { vmm.Ram.Memory(BASE, SIZE) } {
+        let q = queue()
+        q.event_index = true
+        vmm.Ram.store16(AVAIL + 4 + 16, 1)?
+        q.push(0, 0)?
+        assert !q.should_interrupt()?
+        q.push(0, 0)?
+        assert q.should_interrupt()?
+        q.push(0, 0)?
+        assert !q.should_interrupt()?
+    }
+}
+
+test "enable_notify reports a request that raced with it" {
+    provide { vmm.Ram.Memory(BASE, SIZE) } {
+        let q = queue()
+        q.event_index = true
+        assert !q.enable_notify()?
+        describe(0, DATA, 4, 0, 0)?
+        offer(0, 0)?
+        assert q.enable_notify()?
+        assert q.pop()? is .Some(_)
+        assert !q.enable_notify()?
+        assert vmm.Ram.load16(USED + 4 + 64)? == 1
+    }
+}
+
+test "a queue is valid only when ready, aligned and a power of two" {
+    assert queue().is_valid()
+    assert !Queue { ready: false, ..queue() }.is_valid()
+    assert !Queue { size: 0, ..queue() }.is_valid()
+    assert !Queue { size: 6, ..queue() }.is_valid()
+    assert !Queue { size: 16, ..queue() }.is_valid()
+    assert !Queue { desc: DESC + 8, ..queue() }.is_valid()
+    assert !Queue { avail: AVAIL + 1, ..queue() }.is_valid()
+    assert !Queue { used: USED + 2, ..queue() }.is_valid()
+}
+
+test "scatter and gather cross segment boundaries" {
+    provide { vmm.Ram.Memory(BASE, SIZE) } {
+        let segments = [Segment { at: DATA, len: 3 }, Segment { at: DATA + 0x100, len: 0 }, Segment { at: DATA + 0x200, len: 4 }]
+        let data: Vec<u8> = [1, 2, 3, 4, 5]
+        assert scatter(segments, 1, data)? == 5
+        assert gather(segments, 100)? == [0, 1, 2, 3, 4, 5, 0]
+        assert gather(segments, 4)? == [0, 1, 2, 3]
+        assert scatter(segments, 5, data)? == 2
+    }
+}
+
+test "a device without shared memory says so" {
+    let d = Device.new(ID_RNG, 0, 0, [], [256])
+    for at in [0x0b0u64, 0x0b4, 0x0b8, 0x0bc] { assert d.load(at, 4) == 0xffff_ffff }
+    assert d.load(0x0c0, 4) == 0
+}

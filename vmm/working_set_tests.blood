@@ -1,0 +1,40 @@
+namespace vmm.working_set
+
+priv fn sample() -> WorkingSet { WorkingSet { written: [(1, 2), (7, 1)], read: [(3, 4), (90, 10)] } }
+
+test "a list reads back as it was" {
+    let .Some(back) = decode(sample().encode(100), 100) else { assert false; return }
+    assert back.written == sample().written && back.read == sample().read
+}
+
+test "a list for another memory, a cut one and a longer one are refused" {
+    let file = sample().encode(100)
+    assert decode(file, 101) is .None
+    for len in 0..file.len() { assert decode(file[..len], 100) is .None }
+    file.push(0)
+    assert decode(file, 100) is .None
+}
+
+test "runs must be in order and inside the memory" {
+    for bad in [(95u64, 6u64), (3, 0), (2, 1), (0xffff_ffff, 0xffff_ffff)] {
+        let s = WorkingSet { written: [(1, 2), bad], read: [] }
+        assert decode(s.encode(100), 100) is .None
+    }
+}
+
+test "random damage never lets a run out of the memory" {
+    let file = sample().encode(100)
+    for i in 0..file.len() {
+        for value in [0u8, 1, 0x7f, 0xff] {
+            let bad = file.clone()
+            bad[i] = value
+            if decode(bad, 100) is .Some(s) { for (first, len) in vmm.pages.joined(s.written, s.read, 0) { assert first + len <= 100 } }
+        }
+    }
+}
+
+test "a file is never larger than its limit" {
+    let many = [(i * 2, 1u64) for i in 0u64..RUNS_MAX + 10]
+    let file = (WorkingSet { written: many.clone(), read: many.clone() }).encode(1 << 30)
+    assert file.len() <= FILE_MAX && decode(file, 1 << 30) is .Some(_)
+}

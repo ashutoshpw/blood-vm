@@ -1,0 +1,34 @@
+namespace vmm.gpio
+
+const LINE: u32 = 1
+const DATA: u64 = 0x3fc
+
+test "the button wakes a guest that waits for it and lifts once seen" {
+    let g = Gpio.new()
+    provide { vmm.testing.Irq.Count() } {
+        // Linux's gpio-keys: an interrupt on both edges of the pin.
+        g.store(0x408, 4, 1, LINE)
+        g.store(0x410, 4, 1, LINE)
+        g.press_power(LINE)?
+        assert vmm.testing.Interrupts.count(LINE) == 1
+        assert g.load(0x418, 4, LINE) == 1
+        g.store(0x41c, 4, 1, LINE)
+        assert g.load(DATA, 4, LINE) == 1
+        assert vmm.testing.Interrupts.count(LINE) == 2
+        assert g.load(DATA, 4, LINE) == 0
+    }
+}
+
+test "odd accesses do nothing" {
+    let g = Gpio.new()
+    provide { vmm.testing.Irq.Count() } {
+        for size in [0u8, 1, 2, 3, 4, 8, 255] {
+            for at in 0..0x1010u64 {
+                g.store(at, size, 0xffff_ffff_ffff_ffff, LINE)
+                let _ = g.load(at, size, LINE)
+            }
+        }
+        g.store(0x400, 4, 1, LINE)
+        assert (try g.press_power(LINE)) is .Err(_)
+    }
+}

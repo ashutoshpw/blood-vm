@@ -1,0 +1,40 @@
+namespace vmm.metrics
+
+test "a line reports what is new since the last one" {
+    let m = Meters.new()
+    defer m.release()
+    let start = m.read()
+    m.add(UART_WRITE, 3)
+    m.add(drive_slot(0, BLOCK_READS), 2)
+    m.add(drive_slot(1, BLOCK_READS), 5)
+    m.count_net(0, vmm.NetTally { sent: 2, sent_bytes: 300 })
+    m.set(slot("latencies_us.pause_vm"), 7)
+    m.time(MMIO_READ_TIME, 4000)
+    m.time(MMIO_READ_TIME, 9000)
+    let next = m.read()
+    let first = line(next, start, ["a", "b"], ["eth0"], "\"utc_timestamp_ms\":1")
+    assert first.starts_with("{\"utc_timestamp_ms\":1,\"api_server\":{")
+    assert first.ends_with("}}\n")
+    assert first.contains("\"write_count\":3,\"rate_limiter_dropped_bytes\":0}")
+    assert first.contains("\"block_b\":{")
+    assert first.contains("\"read_count\":7,") && first.contains("\"read_count\":5,") && first.contains("\"read_count\":2,")
+    assert first.contains("\"exit_mmio_read_agg\":{\"min_us\":4,\"max_us\":9,\"sum_us\":13}")
+    assert first.contains("\"net_eth0\":{") && first.contains("\"net\":{")
+    assert first.contains("\"tx_bytes_count\":300,") && first.contains("\"tx_packets_count\":2,")
+    let second = line(next, next, ["a", "b"], ["eth0"], "\"utc_timestamp_ms\":2")
+    assert !second.contains("\"read_count\":7,") && second.contains("\"pause_vm\":7,")
+    assert second.contains("\"exit_mmio_read_agg\":{\"min_us\":4,\"max_us\":9,\"sum_us\":0}")
+    let _ = std.json.decode<std.json.Value>(first)?
+}
+
+test "every drive and interface has slots of its own" {
+    assert drive_slot(1, BLOCK_START) == drive_slot(0, BLOCK_START) + DRIVE_SLOTS
+    let m = Meters.new()
+    defer m.release()
+    // The last slot exists, and drives past the last share it.
+    m.add(drive_slot(DRIVES - 1, BLOCK_START) + DRIVE_SLOTS - 1, 1)
+    assert net_slot(0, NET_START) == drive_slot(DRIVES - 1, BLOCK_START) + DRIVE_SLOTS
+    m.add(net_slot(NETS + 5, NET_START) + NET_SLOTS - 1, 1)
+    m.count_disk(100000, vmm.DiskTally { reads: 1, read_bytes: 512, read_ns: 5000 })
+    assert m.read()[drive_slot(DRIVES - 1, BLOCK_READ_BYTES)] == 512
+}

@@ -1,0 +1,27 @@
+namespace vmm.x86
+
+const GIB: u64 = 1 << 30
+
+test "RAM leaves out the holes for devices" {
+    assert ram(128 << 20) == [vmm.Range { at: 0, len: 128 << 20 }]
+    assert ram(3 * GIB) == [vmm.Range { at: 0, len: 3 * GIB }]
+    assert ram(4 * GIB) == [vmm.Range { at: 0, len: 3 * GIB }, vmm.Range { at: 4 * GIB, len: GIB }]
+    assert ram(300 * GIB) == [
+        vmm.Range { at: 0, len: 3 * GIB }
+        vmm.Range { at: 4 * GIB, len: 252 * GIB }
+        vmm.Range { at: 1024 * GIB, len: 45 * GIB }
+    ]
+}
+
+test "every virtio slot has a line of the I/O APIC, and two are left" {
+    let p = vmm.Places.x86()
+    assert p.virtio_irq + p.slots.to_u32() + 1 == LAST_IRQ
+    assert p.virtio + p.slots * vmm.layout.MMIO_SLOT <= PCI_CONFIG
+}
+
+test "the boot timer is where Firecracker's guests look for it" {
+    assert vmm.Places.arm64().boot_timer == 0x4000_0000
+    assert vmm.Places.x86().boot_timer == 0xc000_0000
+    // Its page is the only one before the virtio slots.
+    assert vmm.Places.x86().virtio == 0xc000_1000
+}

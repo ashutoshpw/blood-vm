@@ -1,0 +1,100 @@
+/// The small platform devices: clock, power button and generation.
+namespace vmm.testing
+
+const PIN: u64 = 4
+const IRQ: u32 = 1
+
+test "the clock runs with the host's until the guest sets it" {
+    let r = vmm.rtc.Rtc.new()
+    assert r.load(0, 4, 1000) == 1000
+    r.store(8, 4, 500, 1000)
+    assert r.load(0, 4, 1010) == 510
+    assert r.load(8, 4, 1010) == 500
+    r.store(4, 4, 0xffff_ffff_ffff_ffff, 1000)
+    assert r.load(4, 4, 1000) == 0xffff_ffff
+    // The counter has 32 bits, whatever the host's clock says.
+    assert vmm.rtc.Rtc.new().load(0, 4, 0x1_0000_0005) == 5
+    assert r.load(0xfe0, 4, 0) == 0x31
+    assert r.load(0xffc, 4, 0) == 0xb1
+}
+
+test "hostile clock accesses read zero" {
+    let r = vmm.rtc.Rtc.new()
+    for at in [1u64, 0x14, 0x1c, 0xfe1, 0xffd, 0x1000, 0xffff_ffff_ffff_fffc] { assert r.load(at, 4, 7) == 0 }
+    assert r.load(0, 8, 7) == 0
+    r.store(8, 1, 9, 7)
+    assert r.load(0, 4, 7) == 7
+}
+
+test "a press interrupts and lasts until the guest looks" {
+    provide { vmm.testing.Irq.Count() } {
+        let g = vmm.gpio.Gpio.new()
+        // Linux's gpio-keys: both edges, enabled.
+        g.store(0x408, 1, 1, IRQ)
+        g.store(0x410, 1, 1, IRQ)
+        g.press_power(IRQ)?
+        assert vmm.testing.Interrupts.count(IRQ) == 1
+        assert g.load(0x418, 1, IRQ) == 1
+        g.store(0x41c, 1, 1, IRQ)
+        assert g.load(0x418, 1, IRQ) == 0
+        // Other pins don't show the button, and don't release it.
+        assert g.load(PIN * 2, 1, IRQ) == 0
+        assert g.load(PIN, 1, IRQ) == 1
+        assert vmm.testing.Interrupts.count(IRQ) == 2
+        assert g.load(PIN, 1, IRQ) == 0
+    }
+}
+
+test "a pin the guest drives is no button" {
+    provide { vmm.testing.Irq.Count() } {
+        let g = vmm.gpio.Gpio.new()
+        g.store(0x400, 1, 1, IRQ)
+        assert (try g.press_power(IRQ)) is .Err(_)
+        g.store(PIN, 1, 0xff, IRQ)
+        assert g.load(0x3fc, 1, IRQ) == 1
+        assert vmm.testing.Interrupts.count(IRQ) == 0
+    }
+}
+
+test "hostile pin accesses do nothing" {
+    provide { vmm.testing.Irq.Count() } {
+        let g = vmm.gpio.Gpio.new()
+        for at in [0x1000u64, 0x424, 0xfd1, 0xffff_ffff_ffff_ffff] {
+            g.store(at, 1, 0xff, IRQ)
+            assert g.load(at, 1, IRQ) == 0
+        }
+        g.store(0x410, 8, 0xff, IRQ)
+        assert g.load(0x410, 4, IRQ) == 0
+        assert g.load(0xfe0, 4, IRQ) == 0x61
+        assert g.load(0xffc, 4, IRQ) == 0xb1
+    }
+}
+
+test "a restored guest sees a new generation" {
+    provide { vmm.Ram.Memory(vmm.generation.CLOCK_AT, 2 * vmm.generation.CLOCK_SIZE), vmm.testing.Irq.Count() } {
+        let clock = vmm.generation.CLOCK_AT
+        vmm.generation.publish([1u8 for _ in 0..16], vmm.generation.SYSTEM_END)?
+        assert vmm.Ram.load32(clock)? == 0x4b4c_4356
+        assert vmm.Ram.load64(vmm.generation.ID_AT)? == 0x0101_0101_0101_0101
+        assert vmm.Ram.load32(clock + 12)? == 0
+        vmm.generation.renew([2u8 for _ in 0..16], vmm.generation.SYSTEM_END, vmm.layout.VMGENID_IRQ)?
+        assert vmm.Ram.load64(vmm.generation.ID_AT + 8)? == 0x0202_0202_0202_0202
+        // Even again, so the page is whole.
+        assert vmm.Ram.load32(clock + 12)? == 2
+        assert vmm.Ram.load64(clock + 16)? == 1
+        assert vmm.Ram.load64(clock + 104)? == 1
+        assert vmm.testing.Interrupts.count(vmm.layout.VMGENID_IRQ) == 1
+        assert vmm.testing.Interrupts.count(vmm.layout.VMCLOCK_IRQ) == 1
+    }
+}
+
+test "an x86-64 guest finds the new generation in its own place" {
+    let end = vmm.x86.SYSTEM_END
+    provide { vmm.Ram.Memory(end - 2 * vmm.generation.CLOCK_SIZE, 2 * vmm.generation.CLOCK_SIZE), vmm.testing.Irq.Count() } {
+        vmm.generation.publish([1u8 for _ in 0..16], end)?
+        vmm.generation.renew([2u8 for _ in 0..16], end, 7)?
+        assert vmm.Ram.load64(end - vmm.generation.ID_SIZE)? == 0x0202_0202_0202_0202
+        assert vmm.Ram.load64(end - 2 * vmm.generation.CLOCK_SIZE + 104)? == 1
+        assert vmm.testing.Interrupts.count(7) == 1 && vmm.testing.Interrupts.count(8) == 1
+    }
+}

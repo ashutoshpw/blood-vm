@@ -1,0 +1,48 @@
+namespace vmm.virtio
+
+const LINE: u32 = 9
+
+/// Whether every register the guest was shown reads as if it had asked.
+priv fn is_shown(d: Device) -> bool needs { vmm.testing.Interrupts } {
+    for at in LOADS { if vmm.testing.Interrupts.shown(LINE, at) != .Some(d.load(at, 4).to_u32()) { return false } }
+    for i in 0..(d.config.len() + 3) / 4 {
+        // Like the word at the end here, one may reach past the configuration.
+        let word: u64 = 0
+        for k in 0..4u64 { word |= d.load(CONFIG_START + i * 4 + k, 1) << (k * 8).to_u32() }
+        if vmm.testing.Interrupts.shown(LINE, CONFIG_START + i * 4) != .Some(word.to_u32()) { return false }
+    }
+    vmm.testing.Interrupts.shown(LINE, INTERRUPT_STATUS) == .Some(d.interrupt)
+}
+
+test "the guest is shown every change of a register" {
+    provide { vmm.testing.Irq.Count() } {
+        let d = Device.new(ID_BLOCK, LINE, 0, [1, 2, 3, 4, 5, 6], [256])
+        d.show()
+        assert is_shown(d)
+        let _ = vmm.testing.start(mut d, F_VERSION_1)
+        assert !is_shown(d)
+        d.show()
+        assert is_shown(d)
+        d.signal(INTERRUPT_QUEUE)
+        assert is_shown(d) && vmm.testing.Interrupts.shown(LINE, INTERRUPT_STATUS) == .Some(1)
+        d.set_config([6, 5, 4, 3, 2, 1])
+        assert is_shown(d) && vmm.testing.Interrupts.shown(LINE, INTERRUPT_STATUS) == .Some(3)
+        d.stop()
+        assert is_shown(d) && d.load(0x070, 4) & NEEDS_RESET.to_u64() != 0
+    }
+}
+
+test "draining a queue is silent until it is reported, then interrupts once" {
+    provide { vmm.Ram.Memory(0x8000_0000, 0x1_0000), vmm.testing.Irq.Count() } {
+        let driver = vmm.testing.Driver { at: 0x8000_0000 }
+        let d = Device.new(ID_NET, LINE, 0, [], [256])
+        let _ = vmm.testing.start(mut d, F_VERSION_1)
+        d.queues[0] = driver.queue()
+        for _ in 0..3 { driver.offer([Segment { at: 0x8000_8000, len: 1 }], 1)? }
+        for _ in 0..3 { d.drain(0) { mut q => try { if q.pop()? is .Some(chain) { q.push(chain.head, 0)? }; false } } }
+        assert vmm.testing.Interrupts.count(LINE) == 0 && d.unreported(0) == 3
+        d.report(0)
+        d.report(0)
+        assert vmm.testing.Interrupts.count(LINE) == 1 && d.unreported(0) == 0
+    }
+}

@@ -1,0 +1,137 @@
+namespace vmm.x86
+
+priv fn run_of(count: u64, first: u64) -> Vec<u64> { [first + i for i in 0..count] }
+
+/// A guest on an AMD processor with the features given in leaves 1 and 7.
+priv fn guest(basic_edx: u32, extended_ecx: u32) -> Cpuid {
+    Cpuid {
+        leaves: [
+            Leaf { function: 0, eax: 7, ebx: 0x6874_7541, edx: 0x6974_6e65, ecx: 0x444d_4163 }
+            Leaf { function: 1, edx: basic_edx }
+            Leaf { function: 7, flags: INDEXED, ecx: extended_ecx }
+        ]
+    }
+}
+
+priv fn sample() -> CpuState {
+    CpuState {
+        cpuid: guest(0, 0)
+        tsc_khz: 3_549_998
+        mp_state: 3
+        ssp: 5
+        regs: run_of(REGS_WORDS, 100)
+        sregs: run_of(SREGS_WORDS, 200)
+        xcrs: run_of(XCRS_WORDS, 300)
+        debug: run_of(DEBUG_WORDS, 400)
+        lapic: run_of(LAPIC_WORDS, 500)
+        events: run_of(EVENTS_WORDS, 700)
+        xsave: run_of(XSAVE_WORDS, 800)
+        msrs: [2, 0x174, 11, 0xc000_0102, 22]
+    }
+}
+
+priv fn refused(s: CpuState) -> bool { (try CpuState.decode(s.encode())) is .Err(.Contents) }
+
+test "a vCPU survives the round trip" {
+    let s = CpuState.decode(sample().encode())?
+    assert s.tsc_khz == 3_549_998 && s.mp_state == 3 && s.ssp == 5
+    assert s.regs == run_of(REGS_WORDS, 100)
+    assert s.sregs == run_of(SREGS_WORDS, 200)
+    assert s.xcrs == run_of(XCRS_WORDS, 300)
+    assert s.debug == run_of(DEBUG_WORDS, 400)
+    assert s.lapic == run_of(LAPIC_WORDS, 500)
+    assert s.events == run_of(EVENTS_WORDS, 700)
+    assert s.xsave == run_of(XSAVE_WORDS, 800)
+    assert s.msrs == [2, 0x174, 11, 0xc000_0102, 22]
+    assert s.cpuid.leaves == guest(0, 0).leaves
+    assert CpuState.vendor(sample().encode()) == .Some(.Amd)
+    assert CpuState.vendor([]) == .None
+}
+
+test "the extended state may be larger, as with AMX, but not without end" {
+    let s = sample()
+    s.xsave = run_of(1376, 0)
+    assert CpuState.decode(s.encode())?.xsave.len() == 1376
+    s.xsave = run_of(MAX_XSAVE_WORDS + 1, 0)
+    assert refused(s)
+    s.xsave = run_of(XSAVE_WORDS - 1, 0)
+    assert refused(s)
+}
+
+test "every truncation of a vCPU is refused, and so is more" {
+    let saved = sample().encode()
+    for n in 0..saved.len() / 8 { assert (try CpuState.decode(saved[..n * 8])) is .Err(_) }
+    assert (try CpuState.decode(saved[..saved.len() - 1])) is .Err(_)
+    saved.push(0)
+    assert (try CpuState.decode(saved)) is .Err(_)
+}
+
+test "registers a guest may not have are refused" {
+    // The monitor's own clocks, a performance counter, a branch record, Hyper-V,
+    // and AMD's switch for nested virtualization.
+    for index in [MSR_TSC, MSR_TSC_DEADLINE, 0xc1u64, 0x1db, 0x4000_0000, 0xc001_0117, 0x1_0000_0174, u64.MAX] {
+        let s = sample()
+        s.msrs = [1, index, 0]
+        assert refused(s)
+    }
+}
+
+test "a count of registers that isn't theirs is refused" {
+    for msrs in [row([1, 0x174]), row([2, 0x174, 0]), row([0, 0x174, 0]), row([u64.MAX, 0x174, 0]), row([1 << 63, 0x174, 0])] {
+        let s = sample()
+        s.msrs = msrs.clone()
+        assert refused(s)
+    }
+}
+
+priv fn row(words: [u64]) -> Vec<u64> { words.to_vec() }
+
+test "a guest that could run guests is refused" {
+    let intel = sample()
+    intel.cpuid.leaves[1].ecx = 1 << 5
+    assert refused(intel)
+    let amd = sample()
+    amd.cpuid.leaves.push(Leaf { function: 0x8000_0001, ecx: 1 << 2 })
+    assert refused(amd)
+    // A second leaf of the same number doesn't hide it.
+    let twice = sample()
+    twice.cpuid.leaves.push(Leaf { function: 1, ecx: 1 << 5 })
+    assert refused(twice)
+}
+
+test "the guest's features decide which registers are saved" {
+    let listed = [0x174u32, 0x10, 0x1db, 0x6e0, 0xc1, 0x4000_0000, 0xc000_0081]
+    assert msrs_to_save(listed, guest(0, 0)) == [0x174, 0xc000_0081]
+    assert msrs_to_save([], guest(0, 0)).is_empty()
+    let memory_types = msrs_to_save(listed, guest(1 << 12, 0))
+    assert memory_types.len() == 2 + 16 + 11 + 2 && memory_types.any { m => m == 0x277 }
+    let checks = msrs_to_save(listed, guest(1 << 7, 0))
+    assert checks.len() == 2 + 128
+    let shadow = msrs_to_save([], guest(0, 1 << 7))
+    assert shadow == [0x6a0, 0x6a2, 0x6a4, 0x6a5, 0x6a6, 0x6a7, 0x6a8]
+    // Whatever is saved can be restored, and KVM takes it at once.
+    let all: Vec<u32> = [0x4b56_4d00u32 + i.to_u32() for i in 0..8]
+    for listed_index in listed { all.push(listed_index) }
+    let most = msrs_to_save(all, guest(1 << 12 | 1 << 7, 1 << 7))
+    assert most.all { m => is_saved_msr(m) }
+    assert most.len() <= MAX_MSRS
+}
+
+test "a clock goes on by the time that passed" {
+    let c = CpuClock { tsc: 1000, deadline: 7, kvm_ns: 50 }
+    assert CpuClock.decode(c.encode())? == c
+    assert c.after(0, 2_500_000) == c
+    // 2.5 GHz for 1.000001 seconds.
+    assert c.after(1_000_001_000, 2_500_000) == CpuClock { tsc: 1000 + 2_500_002_500, deadline: 7, kvm_ns: 1_000_001_050 }
+    // Neither centuries nor forged numbers trap.
+    let _ = CpuClock { tsc: u64.MAX, deadline: 0, kvm_ns: u64.MAX }.after(u64.MAX, u64.MAX)
+    assert (try CpuClock.decode([1, 2, 3])) is .Err(_)
+    assert (try CpuClock.decode([0u8 for _ in 0..25])) is .Err(_)
+}
+
+test "hosts of about the same speed share a counter rate" {
+    assert is_same_rate(2_500_000, 2_500_000)
+    assert is_same_rate(2_500_000, 2_500_625) && is_same_rate(2_500_000, 2_499_375)
+    assert !is_same_rate(2_500_000, 2_500_626) && !is_same_rate(2_500_000, 2_499_374)
+    assert !is_same_rate(2_500_000, 0)
+}

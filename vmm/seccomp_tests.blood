@@ -1,0 +1,251 @@
+namespace vmm.seccomp
+
+/// One system call as the kernel shows it to a filter.
+priv struct Call { arch: u64 = AARCH64, number: u64 = 0, args: [u64; 6] = [0; 6] }
+
+priv const AARCH64: u64 = 0xc000_00b7
+priv const X86_64: u64 = 0xc000_003e
+
+/// Runs a program the way the kernel does and returns its verdict. Like the
+/// kernel's checker, it traps on an unknown instruction or a jump off the end.
+priv fn judge(code: [u64], call: Call) -> u64 {
+    let a: u64 = 0
+    let at: u64 = 0
+    loop {
+        let word = code[at]
+        let k = word >> 32
+        let yes = word >> 16 & 0xff
+        let no = word >> 24 & 0xff
+        at += 1
+        match word & 0xffff {
+            LOAD => {
+                assert k % 4 == 0 && k < 64
+                a = if k == AT_NUMBER { call.number } else if k == AT_ARCH { call.arch } else {
+                    call.args[(k - AT_ARGS) / 8] >> (k % 8 * 8) & 0xffff_ffff
+                }
+            }
+            AND => { a &= k }
+            JUMP => { at += k }
+            JUMP_EQ => { at += if a == k { yes } else { no } }
+            JUMP_GT => { at += if a > k { yes } else { no } }
+            JUMP_GE => { at += if a >= k { yes } else { no } }
+            RETURN => return k
+            _ => assert false
+        }
+    }
+}
+
+priv const ALLOW: u64 = 0x7fff_0000
+priv const TRAP: u64 = 0x0003_0000
+
+/// The verdict on `lseek(_, _, argument)` when only `lseek` with `c` is allowed.
+priv fn lseek(c: Condition, argument: u64) -> u64 fails { Error } {
+    let f = Filter { default_action: .Trap, filter_action: .Allow, filter: [Rule { syscall: "lseek", args: .Some([c]) }] }
+    let args: [u64; 6] = [0; 6]
+    args[2] = argument
+    judge(compile(f, .Aarch64)?, Call { number: 62, args })
+}
+
+test "every operator agrees with plain arithmetic at the edges" {
+    let values: Vec<u64> = [0, 1, 5, 0xffff_ffff, 0x1_0000_0000, 0x1_0000_0005, 0x5_0000_0001, 0x7fff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff]
+    let m: u64 = 0xf_0000_0005
+    for v in values {
+        for x in values {
+            for (op, holds) in [
+                (Op.Eq, x == v), (Op.Ne, x != v), (Op.Ge, x >= v), (Op.Gt, x > v),
+                (Op.Le, x <= v), (Op.Lt, x < v), (Op.MaskedEq(m), x & m == v & m)
+            ] {
+                let got = lseek(Condition { index: 2, width: .Qword, op, val: v }, x)?
+                assert got == if holds { ALLOW } else { TRAP }
+            }
+        }
+    }
+}
+
+test "a dword condition ignores the argument's upper half" {
+    let c = Condition { index: 2, width: .Dword, op: .Eq, val: 2 }
+    assert lseek(c, 0xdead_beef_0000_0002)? == ALLOW
+    assert lseek(c, 3)? == TRAP
+    let masked = Condition { index: 2, width: .Dword, op: .MaskedEq(4), val: 0 }
+    assert lseek(masked, 0xffff_ffff_0000_0003)? == ALLOW
+    assert lseek(masked, 7)? == TRAP
+}
+
+priv fn refused(c: Condition) -> bool { (try lseek(c, 0)) is .Err(Error.BadCondition { .. }) }
+
+test "conditions Firecracker refuses are refused" {
+    assert refused(Condition { index: 6, width: .Qword, op: .Eq, val: 0 })
+    assert refused(Condition { index: 2, width: .Dword, op: .Ne, val: 0 })
+    assert refused(Condition { index: 2, width: .Dword, op: .Eq, val: 0x1_0000_0000 })
+    assert refused(Condition { index: 2, width: .Dword, op: .MaskedEq(0x1_0000_0000), val: 0 })
+    let twice = Condition { index: 1, width: .Qword, op: .Ge, val: 0 }
+    let f = Filter { default_action: .Trap, filter_action: .Allow, filter: [Rule { syscall: "read", args: .Some([twice, twice]) }] }
+    assert (try compile(f, .Aarch64)) is .Err(Error.BadCondition { .. })
+}
+
+priv fn mmap(code: [u64], prot: u64, flags: u64) -> u64 {
+    judge(code, Call { arch: X86_64, number: 9, args: [0, 0, prot, flags, 0, 0] })
+}
+
+test "rules for one call are alternatives and conditions in a rule are joint" {
+    let text = """
+        {"vmm": {"default_action": {"errno": 1}, "filter_action": "allow", "filter": [
+            {"syscall": "mmap", "comment": "ours", "args": [
+                {"index": 3, "type": "dword", "op": "eq", "val": 34, "comment": "private and anonymous"},
+                {"index": 2, "type": "dword", "op": {"masked_eq": 4}, "val": 0}]},
+            {"syscall": "read"},
+            {"syscall": "mmap", "args": [{"index": 3, "type": "dword", "op": "eq", "val": 1}]}
+        ]}}
+        """
+    let filters = std.json.decode<Map<str, Filter>>(text)?
+    let code = compile(filters.get("vmm")?, .X86_64)?
+    assert mmap(code, 3, 34) == ALLOW
+    assert mmap(code, 7, 34) == 0x0005_0001
+    assert mmap(code, 7, 1) == ALLOW
+    assert mmap(code, 3, 2) == 0x0005_0001
+    assert judge(code, Call { arch: X86_64, number: 0 }) == ALLOW
+    assert judge(code, Call { arch: X86_64, number: 1 }) == 0x0005_0001
+}
+
+test "another ABI's calls kill the process" {
+    let f = Filter { default_action: .Allow, filter_action: .Trap, filter: [] }
+    assert judge(compile(f, .X86_64)?, Call { arch: AARCH64 }) == KILL_PROCESS
+    assert judge(compile(f, .Aarch64)?, Call { arch: X86_64 }) == KILL_PROCESS
+    assert judge(compile(f, .X86_64)?, Call { arch: X86_64, number: X32_BIT | 1 }) == KILL_PROCESS
+    assert judge(compile(f, .X86_64)?, Call { arch: X86_64, number: 1 }) == ALLOW
+}
+
+/// `count` alternatives for `ioctl`, then `read`.
+priv fn many(count: u64) -> Filter {
+    let filter: Vec<Rule> = []
+    for i in 0..count { filter.push(Rule { syscall: "ioctl", args: .Some([Condition { index: 1, width: .Dword, op: .Eq, val: i }]) }) }
+    filter.push(Rule { syscall: "read" })
+    Filter { default_action: .Trap, filter_action: .Allow, filter }
+}
+
+test "a block longer than a conditional jump still works" {
+    for count in [84u64, 85, 86, 300] {
+        let code = compile(many(count), .Aarch64)?
+        assert judge(code, Call { number: 29, args: [0, count - 1, 0, 0, 0, 0] }) == ALLOW
+        assert judge(code, Call { number: 29, args: [0, count, 0, 0, 0, 0] }) == TRAP
+        assert judge(code, Call { number: 63 }) == ALLOW
+        assert judge(code, Call { number: 64 }) == TRAP
+    }
+    assert (try compile(many(1400), .Aarch64)) is .Err(Error.TooLong { .. })
+}
+
+test "names resolve per architecture" {
+    assert number("ioctl", .X86_64) == .Some(16)
+    assert number("ioctl", .Aarch64) == .Some(29)
+    assert number("open", .Aarch64) == .None
+    assert number("read ", .X86_64) == .None
+    assert number("", .X86_64) == .None
+    let f = Filter { default_action: .Trap, filter_action: .Allow, filter: [Rule { syscall: "open" }] }
+    assert (try compile(f, .Aarch64)) is .Err(Error.UnknownSyscall { .. })
+}
+
+test "every action has the kernel's value" {
+    let verdicts = [a.verdict() for a in std.json.decode<Vec<Action>>("""
+        ["allow", {"errno": 38}, "kill_thread", "kill_process", "log", {"trace": 7}, "trap"]
+        """)?]
+    assert verdicts == [0x7fff_0000, 0x0005_0026, 0, 0x8000_0000, 0x7ffc_0000, 0x7ff0_0007, 0x0003_0000]
+}
+
+test "actions and comparisons are read and written as Firecracker spells them" {
+    for text in ["\"allow\"", "{\"errno\":38}", "\"kill_thread\"", "\"kill_process\"", "\"log\"", "{\"trace\":7}", "\"trap\""] {
+        assert std.json.encode(std.json.decode<Action>(text)?) == text
+    }
+    for text in ["\"eq\"", "\"ge\"", "\"gt\"", "\"le\"", "\"lt\"", "{\"masked_eq\":18446744073709551615}", "\"ne\""] {
+        assert std.json.encode(std.json.decode<Op>(text)?) == text
+    }
+    for text in ["\"errno\"", "{\"errno\":65536}", "{\"allow\":1}", "{}", "7", "{\"errno\":1,\"trace\":1}", "\"Allow\""] {
+        assert (try std.json.decode<Action>(text)) is .Err(_)
+    }
+    assert (try std.json.decode<Op>("\"masked_eq\"")) is .Err(_)
+}
+
+/// The verdict of `f` on `name(args)`.
+priv fn verdict(f: Filter, arch: Arch, name: str, args: [u64; 6]) -> u64 fails { Error } {
+    let .Some(number) = number(name, arch) else { fail Error.UnknownSyscall { name: name.clone() } }
+    judge(compile(f, arch)?, Call { arch: if arch == .X86_64 { X86_64 } else { AARCH64 }, number: number.to_u64(), args })
+}
+
+test "the built-in filters allow the guest's work and little else" {
+    let none: [u64; 6] = [0; 6]
+    for arch in [Arch.X86_64, Arch.Aarch64] {
+        for f in [vmm_filter(arch), vcpu_filter(arch)] {
+            for name in ["read", "write", "futex", "exit_group"] { assert verdict(f, arch, name, none)? == ALLOW }
+            for name in [
+                "execve", "execveat", "clone", "clone3", "openat2", "ptrace", "process_vm_writev", "bpf",
+                "mount", "setns", "unshare", "seccomp", "prctl", "kill", "tgkill", "memfd_create", "io_uring_setup", "userfaultfd"
+            ] { assert verdict(f, arch, name, none)? == TRAP }
+            assert verdict(f, arch, "mmap", [0, 4096, 3, 0x22, 0, 0])? == ALLOW
+            assert verdict(f, arch, "mmap", [0, 4096, 7, 0x22, 0, 0])? == TRAP
+            assert verdict(f, arch, "mmap", [0, 4096, 3, 0x32, 0, 0])? == TRAP
+            assert verdict(f, arch, "mmap", [0, 4096, 3, 0x02, 5, 0])? == TRAP
+            assert verdict(f, arch, "mprotect", [0, 4096, 3, 0, 0, 0])? == ALLOW
+            assert verdict(f, arch, "mprotect", [0, 4096, 5, 0, 0, 0])? == TRAP
+            assert verdict(f, arch, "ioctl", [3, KVM_IRQ_LINE, 0, 0, 0, 0])? == ALLOW
+            // Unix sockets for vsock, but no way onto the network.
+            assert verdict(f, arch, "socket", [1, 1, 0, 0, 0, 0])? == ALLOW
+            for family in [2u64, 10, 16, 17, 40] { assert verdict(f, arch, "socket", [family, 1, 0, 0, 0, 0])? == TRAP }
+            // KVM_CREATE_VM, and TIOCSTI, which types into the terminal.
+            assert verdict(f, arch, "ioctl", [3, 0xae01, 0, 0, 0, 0])? == TRAP
+            assert verdict(f, arch, "ioctl", [0, 0x5412, 0, 0, 0, 0])? == TRAP
+        }
+        // The main thread opens images for `PATCH /drives`, but creates none.
+        assert verdict(vcpu_filter(arch), arch, "openat", none)? == TRAP
+        assert verdict(vmm_filter(arch), arch, "openat", [0, 0, 0x8_0002, 0, 0, 0])? == ALLOW
+        assert verdict(vmm_filter(arch), arch, "openat", [0, 0, 0x8_0042, 0, 0, 0])? == TRAP
+        assert verdict(vmm_filter(arch), arch, "lseek", none)? == ALLOW
+        assert verdict(vcpu_filter(arch), arch, "ioctl", [3, KVM_RUN, 0, 0, 0, 0])? == ALLOW
+        assert verdict(vmm_filter(arch), arch, "ioctl", [3, KVM_RUN, 0, 0, 0, 0])? == TRAP
+        // A snapshot's files are created to be written, and only so.
+        assert verdict(vmm_filter(arch), arch, "openat", [0, 0, 0x8_0241, 0, 0, 0])? == ALLOW
+        assert verdict(vmm_filter(arch), arch, "ftruncate", none)? == ALLOW
+        assert verdict(vmm_filter(arch), arch, "ioctl", [3, KVM_GET_DIRTY_LOG, 0, 0, 0, 0])? == ALLOW
+        // Each thread saves its own part, with what its architecture has.
+        for (request, has) in [(KVM_GET_REG_LIST, Arch.Aarch64), (0xc008_ae88, .X86_64), (0x5000_aea5, .X86_64)] {
+            assert verdict(vcpu_filter(arch), arch, "ioctl", [3, request, 0, 0, 0, 0])? == (if arch == has { ALLOW } else { TRAP })
+            assert verdict(vmm_filter(arch), arch, "ioctl", [3, request, 0, 0, 0, 0])? == TRAP
+        }
+        for (request, has) in [(KVM_GET_DEVICE_ATTR, Arch.Aarch64), (KVM_GET_IRQCHIP, .X86_64), (KVM_GET_PIT2, .X86_64)] {
+            assert verdict(vmm_filter(arch), arch, "ioctl", [3, request, 0, 0, 0, 0])? == (if arch == has { ALLOW } else { TRAP })
+        }
+        // They only get holes: without KEEP_SIZE this would shorten them.
+        assert verdict(vmm_filter(arch), arch, "fallocate", [5, PUNCH_HOLE, 0, 4096, 0, 0])? == ALLOW
+        assert verdict(vmm_filter(arch), arch, "fallocate", [5, 0, 0, 4096, 0, 0])? == TRAP
+        assert verdict(vmm_filter(arch), arch, "sync_file_range", [5, 0, 4096, 2, 0, 0])? == ALLOW
+        assert verdict(vcpu_filter(arch), arch, "madvise", [0, 4096, MADV_POPULATE_WRITE, 0, 0, 0])? == ALLOW
+        assert verdict(vmm_filter(arch), arch, "madvise", [0, 4096, MADV_POPULATE_WRITE, 0, 0, 0])? == TRAP
+        assert verdict(vcpu_filter(arch), arch, "ftruncate", none)? == TRAP
+        assert verdict(vcpu_filter(arch), arch, "openat", [0, 0, 0x8_0241, 0, 0, 0])? == TRAP
+    }
+}
+
+test "on x86-64 the main thread may open files with the older call too" {
+    let none: [u64; 6] = [0; 6]
+    assert verdict(vmm_filter(.X86_64), .X86_64, "open", [0, 0x8_0002, 0, 0, 0, 0])? == ALLOW
+    assert verdict(vmm_filter(.X86_64), .X86_64, "open", [0, 0x8_0042, 0, 0, 0, 0])? == TRAP
+    assert verdict(vmm_filter(.X86_64), .X86_64, "open", [0, 0x8_0241, 0, 0, 0, 0])? == ALLOW
+    assert verdict(vcpu_filter(.X86_64), .X86_64, "open", none)? == TRAP
+}
+
+test "programs are read back by category" {
+    let p = read_programs("{\"VMM\":[6],\"vcpu\":[7,18446744073709551615],\"api\":[]}")?
+    assert p.vmm == [6]
+    assert p.vcpu == [7, 0xffff_ffff_ffff_ffff]
+    assert unreadable("{\"vmm\":[],\"vcpu\":[]}") == "missing api"
+    assert unreadable("{\"vmm\":[],\"vcpu\":[],\"api\":[],\"net\":[]}") == "unknown net"
+    assert unreadable("{\"vmm\":[-1]}") == "not JSON"
+    assert unreadable("") == "not JSON"
+}
+
+priv fn unreadable(text: str) -> str {
+    try { let _ = read_programs(text)?; "fine" } catch {
+        std.json.Bad { .. } => "not JSON"
+        ProgramsError.Unknown { category } => "unknown $category"
+        ProgramsError.Missing { category } => "missing $category"
+        ProgramsError.TooLong { category } => "too long $category"
+    }
+}

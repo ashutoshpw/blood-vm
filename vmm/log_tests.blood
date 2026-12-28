@@ -1,0 +1,15 @@
+namespace vmm.log
+
+test "lines look like Firecracker's" {
+    let at = std.time.at_offset(std.time.Timestamp { ns: 1_000_000_001 }, 3600)
+    let plain = Format { id: "vm" }
+    assert plain.line(at, .Info, "x", "hello") == "1970-01-01T01:00:01.000000001 [vm:main] hello\n"
+    let full = Format { id: "vm", show_level: true, show_origin: true }
+    assert full.line(at, .Warn, "a.blood", "one\ntwo") == "1970-01-01T01:00:01.000000001 [vm:main:WARN:a.blood] one\\ntwo\n"
+}
+
+test "levels" {
+    assert Level.read("WARNING") == .Some(.Warn)
+    assert Level.read("loud") is .None
+    assert Level.Warn.passes(.Info) && !Level.Debug.passes(.Info) && !Level.Error.passes(.Off)
+}

@@ -1,0 +1,94 @@
+namespace vmm.api
+
+priv fn ask(method: Method, path: str, body: str) -> Call fails { Refused } {
+    route(Request { method, path: path.clone(), body: std.bytes.of_str(body) })?
+}
+
+priv fn why(method: Method, path: str, body: str) -> str {
+    match try ask(method, path, body) { .Ok(_) => "", .Err(e) => e.why.clone() }
+}
+
+const JSON_ERROR: str = "An error occurred when deserializing the json body of a request: "
+
+test "paths lead to actions" {
+    assert ask(.Get, "/", "")?.action is .GetInfo
+    assert ask(.Get, "", "")?.action is .GetInfo
+    assert ask(.Get, "//version/", "")?.action is .GetVersion
+    assert ask(.Get, "/version/extra", "")?.action is .GetVersion
+    assert ask(.Get, "/vm/config", "")?.action is .GetConfig
+    assert ask(.Put, "/actions", "{\"action_type\": \"InstanceStart\"}")?.action is .Start
+    assert ask(.Patch, "/vm", "{\"state\": \"Paused\"}")?.action is .Pause
+    assert ask(.Get, "/balloon/hinting/status", "")?.action is .GetHinting
+    assert ask(.Patch, "/balloon/hinting/stop", "")?.action is .StopHinting
+    assert ask(.Delete, "/drives/a", "{\"force\": true}")?.action is .Unplug { kind: .Drive, force: true, .. }
+}
+
+test "unknown paths and methods are refused" {
+    assert why(.Get, "/nothing", "") == "Invalid request method and/or path: GET nothing."
+    assert why(.Get, "/vm", "") == "Invalid request method and/or path: GET vm."
+    assert why(.Get, "/version?x=1", "") == "Invalid request method and/or path: GET version?x=1."
+    assert why(.Delete, "/machine-config", "") == "Invalid request method and/or path: DELETE machine-config."
+    assert why(.Put, "/snapshot/x", "{}") == "Invalid request method and/or path: PUT /snapshot/x."
+    assert why(.Get, "/balloon/hinting", "") == "Unrecognized GET request path `/hinting/`."
+}
+
+test "bodies are there exactly when they should be" {
+    assert why(.Get, "/", "{}") == "GET request cannot have a body."
+    assert why(.Put, "/nothing", "") == "Empty PUT request."
+    assert why(.Patch, "/vm", "") == "Empty PATCH request."
+    assert why(.Patch, "/machine-config", "{}") == "Empty PATCH request."
+}
+
+test "ids are checked and must agree" {
+    assert why(.Put, "/drives", "{}") == "The ID cannot be empty."
+    assert why(.Put, "/drives/a-b", "{}") == "API Resource IDs can only contain alphanumeric characters and underscores."
+    assert why(.Put, "/drives/a", "{\"drive_id\": \"b\", \"is_root_device\": false}") == "The id from the path does not match the id from the body!"
+    assert why(.Put, "/network-interfaces/eth0", "{\"iface_id\": \"eth1\", \"host_dev_name\": \"t\"}") == "The id from the path [eth0] does not match the id from the body [eth1]!"
+}
+
+test "body errors name the field and the place" {
+    assert why(.Put, "/machine-config", "{}") == "${JSON_ERROR}missing field `vcpu_count` at line 1 column 2."
+    assert why(.Put, "/machine-config", "{\"vcpu_count\": 2}") == "${JSON_ERROR}missing field `mem_size_mib` at line 1 column 17."
+    assert why(.Put, "/machine-config", "{\"vcpu_count\": -1, \"mem_size_mib\": 256}") == "${JSON_ERROR}invalid value: integer `-1`, expected u16 at line 1 column 17."
+    assert why(.Put, "/machine-config", "{\"vcpu_count\": \"2\", \"mem_size_mib\": 256}") == "${JSON_ERROR}invalid type: string \"2\", expected u16 at line 1 column 18."
+    assert why(.Put, "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 256, \"foo\": 1}") == "${JSON_ERROR}unknown field `foo` at line 1 column 44."
+    assert why(.Put, "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 256, \"vcpu_count\": 3}") == "${JSON_ERROR}duplicate field `vcpu_count` at line 1 column 51."
+    assert why(.Patch, "/vm", "{\"state\": \"x\"}") == "${JSON_ERROR}unknown variant `x` at line 1 column 13."
+    assert why(.Put, "/cpu-config", "x") == "${JSON_ERROR}expected value at line 1 column 1."
+    assert why(.Put, "/mmds", "nope") == "${JSON_ERROR}expected ident at line 1 column 2."
+    assert why(.Put, "/mmds", "{\"a\": trux}") == "${JSON_ERROR}expected ident at line 1 column 10."
+    assert why(.Put, "/boot-source", "{\"a\": \"\\\"}").starts_with(JSON_ERROR)
+}
+
+test "nested documents can't exhaust the stack" {
+    assert why(.Put, "/mmds", "[".repeat(50000)).starts_with(JSON_ERROR)
+    assert why(.Put, "/mmds", "{\"a\":".repeat(10000)).starts_with(JSON_ERROR)
+}
+
+test "deprecated fields are reported" {
+    assert ask(.Put, "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 256, \"cpu_template\": \"None\"}")?.deprecated is .Some(_)
+    assert ask(.Put, "/mmds/config", "{\"network_interfaces\": []}")?.deprecated is .Some(_)
+    assert ask(.Put, "/mmds/config", "{\"version\": \"V2\", \"network_interfaces\": []}")?.deprecated is .None
+    let load = "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\"}"
+    assert ask(.Put, "/snapshot/load", load)?.deprecated is .Some(_)
+    assert why(.Put, "/snapshot/load", "{\"snapshot_path\": \"/s\"}") == "${JSON_ERROR}missing field: either `mem_backend` or `mem_file_path` is required."
+}
+
+test "actions have their time" {
+    let early = Action.Pause
+    let late = Action.Start
+    assert (try early.check_phase(false)) is .Err(_)
+    assert (try early.check_phase(true)) is .Ok(_)
+    assert (try late.check_phase(true)) is .Err(_)
+    assert (try late.check_phase(false)) is .Ok(_)
+    assert (try Action.GetInfo.check_phase(true)) is .Ok(_)
+}
+
+test "requests are counted and described without metadata" {
+    let r = Request { method: .Put, path: "/mmds", body: [123, 125] }
+    assert r.counter() == "put_api_requests.mmds"
+    assert r.describe() == "Put request on \"/mmds\""
+    let p = Request { method: .Patch, path: "/vm", body: std.bytes.of_str("{\"a\": 1}") }
+    assert p.counter() == ""
+    assert p.describe() == "Patch request on \"/vm\" with body \"{\\\"a\\\": 1}\""
+}

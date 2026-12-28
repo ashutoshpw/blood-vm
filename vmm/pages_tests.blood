@@ -1,0 +1,46 @@
+namespace vmm.pages
+
+test "runs join neighbours, across words too" {
+    let bits: [u64; 3] = [0; 3]
+    for i in [0u64, 1, 5, 62, 63, 64, 65, 130] { mark(mut bits, i) }
+    assert runs(bits, 192) == [(0, 2), (5, 1), (62, 4), (130, 1)]
+    // Bits past the count don't exist.
+    assert runs(bits, 64) == [(0, 2), (5, 1), (62, 2)]
+    assert runs(bits, 0).is_empty()
+}
+
+test "a full or empty set is one run or none" {
+    assert runs([u64.MAX, u64.MAX], 100) == [(0, 100)]
+    assert runs([0, 0], 100).is_empty()
+}
+
+const RUNS: [(u64, u64); 3] = [(2, 4), (10, 1), (20, 10)]
+
+test "a window onto runs cuts those at its edges" {
+    assert within(RUNS, 0, 100) == RUNS.to_vec()
+    assert within(RUNS, 4, 20) == [(0, 2), (6, 1), (16, 4)]
+    assert within(RUNS, 6, 4).is_empty()
+}
+
+test "taking runs away splits what they touch" {
+    assert without(RUNS, []) == RUNS.to_vec()
+    assert without(RUNS, [(0, 100)]).is_empty()
+    // One run across two others, then two inside one.
+    assert without(RUNS, [(5, 6), (21, 2), (25, 1)]) == [(2, 3), (20, 1), (23, 2), (26, 4)]
+}
+
+test "joining closes small gaps and swallows overlaps" {
+    assert joined(RUNS, [], 0) == RUNS.to_vec()
+    assert joined(RUNS, [(4, 3), (12, 1)], 0) == [(2, 5), (10, 1), (12, 1), (20, 10)]
+    assert joined(RUNS, [(4, 3), (12, 1)], 3) == [(2, 11), (20, 10)]
+    assert joined([(0, 100)], RUNS, 0) == [(0, 100)]
+}
+
+test "a block is dense from the least number of pages on" {
+    // Blocks of 8: two and four pages in the first two, then a full one and six.
+    let runs = [(6u64, 4u64), (14, 2), (24, 14)]
+    assert dense(runs, 8, 4) == [(8, 8), (24, 16)]
+    assert dense(runs, 8, 2) == [(0, 16), (24, 16)]
+    assert dense(runs, 8, 7) == [(24, 8)]
+    assert dense([], 8, 1).is_empty()
+}

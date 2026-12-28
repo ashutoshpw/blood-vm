@@ -1,0 +1,642 @@
+namespace vmm.vsock
+
+const BASE: u64 = 0x8000_0000
+const SIZE: u64 = 0x10_0000
+/// Each queue's rings, then each queue's buffers.
+const RINGS: u64 = 0x4000
+const BUFFERS: u64 = BASE + 0x2_0000
+const SLOTS: u16 = 8
+
+const CID: u32 = 3
+const HUB: vmm.StreamHub = vmm.StreamHub { listener: vmm.StreamId { id: 0 }, queue: 0 }
+
+/// One end of a pretend socket, as the host program holding the other sees it.
+priv struct Socket {
+    /// Written by the program, not yet read by the device.
+    said: std.bytes.Bytes
+    heard: std.bytes.Bytes
+    /// How much more the socket takes before it blocks.
+    room: u64
+    finished: bool = false
+    broken: bool = false
+    open: bool = true
+    watched: bool = false
+}
+
+priv struct Host {
+    /// Slot zero stands for the listener.
+    sockets: Vec<Socket>
+    waiting: Vec<u32>
+    listening: Vec<str>
+    events: Vec<vmm.StreamEvent>
+}
+
+priv fn Host.start() -> std.sync.Mutex<Host> {
+    std.sync.Mutex.new(Host { sockets: [Socket.new()], waiting: [], listening: [], events: [] })
+}
+
+priv fn Socket.new() -> Socket { Socket { said: std.bytes.Bytes.new(), heard: std.bytes.Bytes.new(), room: u64.MAX } }
+
+priv fn Host.socket(mut h: Host) -> vmm.StreamId {
+    h.sockets.push(Socket.new())
+    vmm.StreamId { id: (h.sockets.len() - 1).to_u32() }
+}
+
+/// The host programs.
+shareable service Programs {
+    fn dial() -> vmm.StreamId
+    fn say(s: vmm.StreamId, text: str) -> ()
+    fn finish(s: vmm.StreamId) -> ()
+    fn vanish(s: vmm.StreamId) -> ()
+    /// Takes what the socket holds and leaves room for `room` more bytes.
+    fn hear(s: vmm.StreamId, room: u64) -> str
+    fn listen(path: str) -> ()
+    fn is_open(s: vmm.StreamId) -> bool
+    fn is_watched(s: vmm.StreamId) -> bool
+    fn count_open() -> u64
+}
+
+layer Streams.Fake(): vmm.Streams, Programs needs { vmm.Ram } {
+    let host: std.sync.Mutex<Host> = Host.start()
+
+    fn accept(_hub: vmm.StreamHub) -> Option<vmm.StreamId> {
+        host.with { mut h => if h.waiting.is_empty() { .None } else { match try h.waiting.remove(0) { .Ok(id) => .Some(vmm.StreamId { id }), .Err(_) => .None } } }
+    }
+    fn connect(_hub: vmm.StreamHub, path: str) -> Option<vmm.StreamId> {
+        host.with { mut h => if h.listening.contains(path) { .Some(h.socket()) } else { .None } }
+    }
+    fn read(stream: vmm.StreamId, into: [vmm.virtio.Segment]) -> u64 fails { vmm.StreamError } {
+        let got = take_said(host, stream, vmm.virtio.total(into))?
+        match try vmm.virtio.scatter(into, 0, got) { .Ok(n) => n, .Err(bad) => fail vmm.StreamError.Address { bad } }
+    }
+    fn write(stream: vmm.StreamId, from: [vmm.virtio.Segment]) -> u64 fails { vmm.StreamError } {
+        match try vmm.virtio.gather(from, u64.MAX) {
+            .Ok(data) => put_heard(host, stream, data)?
+            .Err(bad) => fail vmm.StreamError.Address { bad }
+        }
+    }
+    fn receive(stream: vmm.StreamId, mut out: [u8]) -> u64 fails { vmm.StreamError } {
+        let got = take_said(host, stream, out.len())?
+        for i in 0..got.len() { out[i] = got[i] }
+        got.len()
+    }
+    fn send(stream: vmm.StreamId, data: [u8]) -> u64 fails { vmm.StreamError } { put_heard(host, stream, data)? }
+    fn watch_writable(_hub: vmm.StreamHub, stream: vmm.StreamId, on: bool) -> () { host.with { mut h => h.sockets[stream.id.to_u64()].watched = on } }
+    fn ready(_hub: vmm.StreamHub) -> Vec<vmm.StreamEvent> { host.with { mut h => std.mem.take(mut h.events) } }
+    fn close(stream: vmm.StreamId) -> () { host.with { mut h => h.sockets[stream.id.to_u64()].open = false } }
+
+    fn dial() -> vmm.StreamId {
+        host.with { mut h =>
+            let s = h.socket()
+            h.waiting.push(s.id)
+            h.events.push(vmm.StreamEvent { stream: HUB.listener, readable: true, writable: false })
+            s
+        }
+    }
+    fn say(s: vmm.StreamId, text: str) -> () {
+        host.with { mut h =>
+            h.sockets[s.id.to_u64()].said.push_str(text)
+            h.events.push(vmm.StreamEvent { stream: s, readable: true, writable: false })
+        }
+    }
+    fn finish(s: vmm.StreamId) -> () {
+        host.with { mut h =>
+            h.sockets[s.id.to_u64()].finished = true
+            h.events.push(vmm.StreamEvent { stream: s, readable: true, writable: false })
+        }
+    }
+    fn vanish(s: vmm.StreamId) -> () { host.with { mut h => h.sockets[s.id.to_u64()].broken = true } }
+    fn hear(s: vmm.StreamId, room: u64) -> str {
+        host.with { mut h =>
+            let i = s.id.to_u64()
+            let text = std.text.from_utf8_lossy(h.sockets[i].heard.view_of())
+            h.sockets[i].heard.clear()
+            h.sockets[i].room = room
+            if h.sockets[i].watched { h.events.push(vmm.StreamEvent { stream: s, readable: false, writable: true }) }
+            text
+        }
+    }
+    fn listen(path: str) -> () { host.with { mut h => h.listening.push(path.clone()) } }
+    fn is_open(s: vmm.StreamId) -> bool { host.with { mut h => h.sockets[s.id.to_u64()].open } }
+    fn is_watched(s: vmm.StreamId) -> bool { host.with { mut h => h.sockets[s.id.to_u64()].watched } }
+    fn count_open() -> u64 {
+        host.with { mut h =>
+            let n: u64 = 0
+            for s in h.sockets { if s.open { n += 1 } }
+            n - 1
+        }
+    }
+}
+
+priv fn take_said(host: std.sync.Mutex<Host>, s: vmm.StreamId, want: u64) -> Vec<u8> fails { vmm.StreamError } {
+    let got: Result<Vec<u8>, vmm.StreamError> = host.with { mut h =>
+        let i = s.id.to_u64()
+        if h.sockets[i].broken || !h.sockets[i].open {
+            .Err(.Failed)
+        } else if h.sockets[i].said.is_empty() {
+            if h.sockets[i].finished { .Ok([]) } else { .Err(.Blocked) }
+        } else {
+            let n = std.num.min(want, h.sockets[i].said.len())
+            let taken = h.sockets[i].said.view_of()[0..n].to_vec()
+            h.sockets[i].said.consume(n)
+            .Ok(taken)
+        }
+    }
+    got?
+}
+
+priv fn put_heard(host: std.sync.Mutex<Host>, s: vmm.StreamId, data: [u8]) -> u64 fails { vmm.StreamError } {
+    let put: Result<u64, vmm.StreamError> = host.with { mut h =>
+        let i = s.id.to_u64()
+        let n = std.num.min(data.len(), h.sockets[i].room)
+        if h.sockets[i].broken || !h.sockets[i].open {
+            .Err(.Failed)
+        } else if n == 0 {
+            .Err(.Blocked)
+        } else {
+            h.sockets[i].heard.push_bytes(data[0..n])
+            h.sockets[i].room -= n
+            .Ok(n)
+        }
+    }
+    put?
+}
+
+/// The guest's driver and the device it drives.
+priv struct Rig {
+    v: Vsock
+    d: vmm.virtio.Device
+    now: u64 = 1
+    sent: u16 = 0
+    offered: u16 = 0
+    seen: u16 = 0
+}
+
+priv fn rings(queue: u64) -> u64 { BASE + queue * RINGS }
+
+/// A running device whose receive queue holds `buffers` buffers of `size` bytes.
+priv fn rig(buffers: u16, size: u32) -> Rig needs { vmm.Ram, vmm.Irq, vmm.Streams } fails { vmm.BadAddress } {
+    let v = Vsock.new(CID, "/v", HUB)
+    let d = v.device(0)
+    d.status = 0xf
+    for i in 0..3 {
+        d.queues[i] = vmm.virtio.Queue { max_size: SLOTS, size: SLOTS, ready: true, desc: rings(i), avail: rings(i) + 0x1000, used: rings(i) + 0x2000 }
+    }
+    let r = Rig { v, d }
+    r.offer(buffers, size)?
+    r
+}
+
+priv fn offer_at(queue: u64, n: u16, at: u64, len: u32, writable: bool) needs { vmm.Ram } fails { vmm.BadAddress } {
+    let slot = (n % SLOTS).to_u64()
+    let desc = std.bytes.Bytes.new()
+    desc.push_u64_le(at)
+    desc.push_u32_le(len)
+    desc.push_u32_le(if writable { 2 } else { 0 })
+    vmm.Ram.write(rings(queue) + slot * 16, desc.view_of())?
+    vmm.Ram.store16(rings(queue) + 0x1000 + 4 + slot * 2, slot.to_u16())?
+    vmm.Ram.store16(rings(queue) + 0x1000 + 2, n.wrapping_add(1))?
+}
+
+/// Gives the device `count` more receive buffers of `size` bytes.
+priv fn Rig.offer(mut r: Rig, count: u16, size: u32) needs { vmm.Ram, vmm.Irq, vmm.Streams } fails { vmm.BadAddress } {
+    for _ in 0..count {
+        offer_at(RX, r.offered, BUFFERS + (r.offered % SLOTS).to_u64() * 0x1000, size, true)?
+        r.offered = r.offered.wrapping_add(1)
+    }
+    r.v.on_store(mut r.d, .Notify { queue: RX }, r.now)
+}
+
+/// Sends a packet with the header `h` and as many `x`s as it announces.
+priv fn Rig.send(mut r: Rig, h: Header) needs { vmm.Ram, vmm.Irq, vmm.Streams } fails { vmm.BadAddress } {
+    let at = BUFFERS + SLOTS.to_u64() * 0x1000
+    vmm.Ram.write(at, h.encode())?
+    vmm.Ram.write(at + HEADER_SIZE, Vec.filled<u8>(h.len.to_u64(), 'x'))?
+    offer_at(TX, r.sent, at, (HEADER_SIZE + h.len.to_u64()).to_u32(), false)?
+    r.sent = r.sent.wrapping_add(1)
+    r.v.on_store(mut r.d, .Notify { queue: TX }, r.now)
+}
+
+/// What the device sent since the last look, and the buffers given back to it.
+priv fn Rig.received(mut r: Rig) -> Vec<Header> needs { vmm.Ram } fails { vmm.BadAddress } {
+    let out: Vec<Header> = []
+    while r.seen != vmm.Ram.load16(rings(RX) + 0x2000 + 2)? {
+        let slot = (r.seen % SLOTS).to_u64()
+        let id = vmm.Ram.load32(rings(RX) + 0x2000 + 4 + slot * 8)?.to_u64()
+        let len = vmm.Ram.load32(rings(RX) + 0x2000 + 8 + slot * 8)?
+        if len > 0 {
+            let packet = [vmm.virtio.Segment { at: BUFFERS + id * 0x1000, len }]
+            if read_header(packet) is .Some(h) { out.push(h) }
+        }
+        r.seen = r.seen.wrapping_add(1)
+    }
+    out
+}
+
+priv fn Rig.ops(mut r: Rig) -> Vec<u16> needs { vmm.Ram } fails { vmm.BadAddress } { [h.op for h in r.received()?] }
+
+priv fn Rig.host(mut r: Rig) needs { vmm.Ram, vmm.Irq, vmm.Streams } { r.v.on_host(mut r.d, r.now) }
+
+/// A packet from guest port 1000 to host port `port`.
+priv fn packet(op: u16, port: u32) -> Header {
+    Header { src_cid: CID.to_u64(), dst_cid: HOST_CID, src_port: 1000, dst_port: port, op, buf_alloc: 0x1_0000 }
+}
+
+/// Connects the guest to host port 52 and returns the host's socket.
+priv fn Rig.open(mut r: Rig) -> vmm.StreamId needs { vmm.Ram, vmm.Irq, vmm.Streams, Programs } fails { vmm.BadAddress } {
+    Programs.listen("/v_52")
+    r.send(packet(OP_REQUEST, 52))?
+    assert r.ops()? == [OP_RESPONSE]
+    vmm.StreamId { id: 1 }
+}
+
+test "a header survives encoding" {
+    provide { vmm.Ram.Memory(BASE, SIZE) } {
+        let h = Header { src_cid: 3, dst_cid: 2, src_port: 7, dst_port: 8, len: 5, op: OP_RW, flags: 3, buf_alloc: 9, fwd_cnt: 10 }
+        assert h.encode().len() == HEADER_SIZE
+        vmm.Ram.write(BASE, h.encode())?
+        assert read_header([vmm.virtio.Segment { at: BASE, len: 49 }]) == .Some(h)
+        // One byte of the claimed data is missing.
+        assert read_header([vmm.virtio.Segment { at: BASE, len: 48 }]) is .None
+        assert read_header([vmm.virtio.Segment { at: BASE, len: 43 }]) is .None
+        assert read_header([vmm.virtio.Segment { at: 0x1000, len: 100 }]) is .None
+        vmm.Ram.write(BASE, Header { len: MAX_DATA.to_u32() + 1, ..h }.encode())?
+        assert read_header([vmm.virtio.Segment { at: BASE, len: 0x8_0000 }]) is .None
+    }
+}
+
+test "the device has Firecracker's identity" {
+    let d = Vsock.new(0x1234, "/v", HUB).device(5)
+    assert d.features == vmm.virtio.F_VERSION_1 | vmm.virtio.F_EVENT_IDX | 1 << 35
+    assert d.config == [0x34, 0x12, 0, 0, 0, 0, 0, 0]
+    assert d.queues.len() == 3
+}
+
+test "commands parse as Firecracker parses them" {
+    assert parse_command(b"CONNECT 52\n") == .Some(52)
+    assert parse_command(b"connect   4294967295 \n") == .Some(4294967295)
+    assert parse_command(b"Connect\t7 more\n") == .Some(7)
+    assert parse_command(b"CONNECT 4294967296\n") is .None
+    assert parse_command(b"CONNECT -1\n") is .None
+    assert parse_command(b"CONNECT   \n") is .None
+    assert parse_command(b"GET / HTTP\n") is .None
+    assert parse_command([0xff, 0xfe, 0x20, 0x31]) is .None
+}
+
+test "a host client reaches a guest port" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(8, 300)?
+        let s = Programs.dial()
+        r.host()
+        // The line may come in pieces, and data may follow it at once.
+        Programs.say(s, "CONN")
+        r.host()
+        Programs.say(s, "ECT 70")
+        r.host()
+        assert r.ops()? == []
+        Programs.say(s, "\nhello")
+        r.host()
+        let asked = r.received()?
+        assert asked == [Header { src_cid: 2, dst_cid: 3, src_port: 1 << 30, dst_port: 70, op: OP_REQUEST, buf_alloc: 0x1_0000 }]
+        let port: u32 = 1 << 30
+        r.send(Header { src_port: 70, ..packet(OP_RESPONSE, port) })?
+        assert Programs.hear(s, 100) == "OK 1073741824\n"
+        let data = r.received()?
+        assert data.len() == 1 && data[0].op == OP_RW && data[0].len == 5
+        assert vmm.virtio.gather([vmm.virtio.Segment { at: BUFFERS + 0x1000 + HEADER_SIZE, len: 5 }], 5)? == b"hello"
+        assert vmm.testing.Interrupts.count(0) > 0
+    }
+}
+
+test "bad commands and vanished clients are dropped" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(8, 300)?
+        let noise = Programs.dial()
+        let endless = Programs.dial()
+        let gone = Programs.dial()
+        r.host()
+        Programs.say(noise, "GET / HTTP/1.1\n")
+        Programs.say(endless, "CONNECT                              ")
+        Programs.finish(gone)
+        r.host()
+        assert Programs.count_open() == 0
+        assert r.ops()? == []
+    }
+}
+
+test "the guest reaches a host socket named after the port" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(8, 300)?
+        let s = r.open()?
+        r.send(Header { len: 5, ..packet(OP_RW, 52) })?
+        assert Programs.hear(s, u64.MAX) == "xxxxx"
+        Programs.say(s, "answer")
+        r.host()
+        let got = r.received()?
+        assert got.len() == 1 && got[0].op == OP_RW && got[0].len == 6 && got[0].fwd_cnt == 5
+    }
+}
+
+test "requests nothing answers are reset" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(8, 300)?
+        r.send(packet(OP_REQUEST, 53))?
+        // This range belongs to host clients, even if a socket has the name.
+        Programs.listen("/v_1073741824")
+        r.send(packet(OP_REQUEST, 1 << 30))?
+        // Data for no connection, and a type that isn't a stream.
+        r.send(packet(OP_RW, 54))?
+        r.send(Header { kind: 2, ..packet(OP_REQUEST, 52) })?
+        let got = r.received()?
+        assert [h.op for h in got] == [OP_RST, OP_RST, OP_RST, OP_RST]
+        assert got[0].src_port == 53 && got[0].dst_port == 1000 && got[0].dst_cid == 3
+        // Other addresses aren't ours to answer for.
+        r.send(Header { dst_cid: 9, ..packet(OP_REQUEST, 52) })?
+        assert r.ops()? == []
+        assert Programs.count_open() == 0
+    }
+}
+
+test "the host sends no more than the guest has room for" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(8, 300)?
+        let s = r.open()?
+        r.send(Header { buf_alloc: 4, ..packet(OP_CREDIT_UPDATE, 52) })?
+        Programs.say(s, "123456")
+        r.host()
+        let got = r.received()?
+        assert [h.op for h in got] == [OP_RW, OP_CREDIT_REQUEST]
+        assert got[0].len == 4
+        // Still no room: ask no second time.
+        r.send(Header { buf_alloc: 4, ..packet(OP_CREDIT_UPDATE, 52) })?
+        assert r.ops()? == []
+        r.send(Header { buf_alloc: 4, fwd_cnt: 4, ..packet(OP_CREDIT_UPDATE, 52) })?
+        let rest = r.received()?
+        assert rest.len() == 1 && rest[0].len == 2
+    }
+}
+
+test "a guest that shrinks its buffer gets nothing until it fits again" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(8, 300)?
+        let s = r.open()?
+        r.send(Header { buf_alloc: 8, ..packet(OP_CREDIT_UPDATE, 52) })?
+        Programs.say(s, "123456")
+        r.host()
+        assert r.ops()? == [OP_RW]
+        r.send(Header { buf_alloc: 4, ..packet(OP_CREDIT_UPDATE, 52) })?
+        Programs.say(s, "789")
+        r.host()
+        assert r.ops()? == [OP_CREDIT_REQUEST]
+        r.send(Header { buf_alloc: 4, fwd_cnt: 6, ..packet(OP_CREDIT_UPDATE, 52) })?
+        assert r.ops()? == [OP_RW]
+    }
+}
+
+test "the guest hears about room before it runs out" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(8, 300)?
+        let _ = r.open()?
+        for _ in 0..15 { r.send(Header { len: 0x1000, ..packet(OP_RW, 52) })? }
+        assert r.ops()? == []
+        r.send(Header { len: 1, ..packet(OP_RW, 52) })?
+        let got = r.received()?
+        assert got.len() == 1 && got[0].op == OP_CREDIT_UPDATE && got[0].fwd_cnt == 0xf001
+        r.send(packet(OP_CREDIT_REQUEST, 52))?
+        assert r.ops()? == [OP_CREDIT_UPDATE]
+    }
+}
+
+test "data outside guest memory ends the connection, not the monitor" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(8, 300)?
+        let s = r.open()?
+        let at = BUFFERS + 0xe000
+        vmm.Ram.write(at, Header { len: 8, ..packet(OP_RW, 52) }.encode())?
+        let desc = std.bytes.Bytes.new()
+        desc.push_u64_le(at)
+        desc.push_u64_le(HEADER_SIZE | 1 << 32 | 2 << 48)
+        vmm.Ram.write(rings(TX) + 16, desc.view_of())?
+        desc.clear()
+        desc.push_u64_le(BASE + SIZE - 4)
+        desc.push_u64_le(8)
+        vmm.Ram.write(rings(TX) + 32, desc.view_of())?
+        vmm.Ram.store16(rings(TX) + 0x1000 + 4 + 2, 1)?
+        vmm.Ram.store16(rings(TX) + 0x1000 + 2, 2)?
+        r.v.on_store(mut r.d, .Notify { queue: TX }, r.now)
+        assert r.ops()? == [OP_RST]
+        assert !Programs.is_open(s)
+    }
+}
+
+test "a slow host stream costs one buffer and loses nothing" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(8, 300)?
+        let s = r.open()?
+        let _ = Programs.hear(s, 100)
+        r.send(Header { len: 0x8000, ..packet(OP_RW, 52) })?
+        r.send(Header { len: 0x8000, ..packet(OP_RW, 52) })?
+        assert Programs.is_watched(s)
+        assert Programs.hear(s, u64.MAX).len() == 100
+        r.host()
+        assert Programs.hear(s, 0).len() == 0x1_0000 - 100
+        assert !Programs.is_watched(s)
+        assert r.ops()? == [OP_CREDIT_UPDATE]
+        // A guest that ignores its credit is cut off.
+        r.send(Header { len: 0x1_0000, ..packet(OP_RW, 52) })?
+        assert r.ops()? == []
+        r.send(Header { len: 1, ..packet(OP_RW, 52) })?
+        assert r.ops()? == [OP_RST]
+        assert !Programs.is_open(s)
+    }
+}
+
+test "a guest that closes gets its reset once everything is written" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(8, 300)?
+        let s = r.open()?
+        let _ = Programs.hear(s, 1)
+        r.send(Header { len: 3, ..packet(OP_RW, 52) })?
+        r.send(Header { flags: DONE_RECEIVING, ..packet(OP_SHUTDOWN, 52) })?
+        r.send(Header { flags: DONE_SENDING, ..packet(OP_SHUTDOWN, 52) })?
+        assert r.ops()? == []
+        assert Programs.hear(s, 10) == "x"
+        r.host()
+        assert Programs.hear(s, 10) == "xx"
+        assert r.ops()? == [OP_RST]
+        assert !Programs.is_open(s)
+    }
+}
+
+test "a host that closes shuts the guest down, and a guest that ignores it is reset" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(8, 300)?
+        let s = r.open()?
+        Programs.say(s, "bye")
+        Programs.finish(s)
+        r.host()
+        let got = r.received()?
+        assert [h.op for h in got] == [OP_RW, OP_SHUTDOWN]
+        assert got[1].flags == 3
+        r.now += PATIENCE_NS - 1
+        r.host()
+        assert Programs.is_open(s)
+        r.now += 1
+        r.host()
+        assert r.ops()? == [OP_RST]
+        assert !Programs.is_open(s)
+    }
+}
+
+test "a host client that left before the guest answered is reset" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(8, 300)?
+        let s = Programs.dial()
+        Programs.say(s, "CONNECT 70\n")
+        r.host()
+        assert r.ops()? == [OP_REQUEST]
+        Programs.vanish(s)
+        r.send(Header { src_port: 70, ..packet(OP_RESPONSE, 1 << 30) })?
+        assert r.ops()? == [OP_RST]
+    }
+}
+
+test "connections take turns" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(3, 48)?
+        let a = r.open()?
+        r.send(Header { src_port: 1001, ..packet(OP_REQUEST, 52) })?
+        let _ = r.received()?
+        let b = vmm.StreamId { id: 2 }
+        Programs.say(a, "aaaaaaaaaaaa")
+        Programs.say(b, "bbbbbbbb")
+        r.host()
+        r.offer(4, 48)?
+        assert [h.dst_port for h in r.received()?] == [1000, 1001, 1000, 1001, 1000]
+    }
+}
+
+test "a buffer too small for data goes back empty" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(1, 300)?
+        let s = r.open()?
+        Programs.say(s, "x")
+        r.host()
+        r.offer(2, 44)?
+        assert r.received()? == []
+        assert vmm.Ram.load16(rings(RX) + 0x2000 + 2)? == 3
+        r.offer(1, 45)?
+        assert r.ops()? == [OP_RW]
+    }
+}
+
+test "a guest that never takes its packets can't make the queues grow" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(0, 300)?
+        Programs.listen("/v_52")
+        for _ in 0..600 {
+            r.send(packet(OP_REQUEST, 52))?
+            r.send(packet(OP_RST, 52))?
+            r.send(packet(OP_RW, 60))?
+        }
+        assert r.v.news.len() == 0
+        assert r.v.resets.len() == MAX_RESETS
+        assert Programs.count_open() == 0
+    }
+}
+
+test "the connection limit counts everyone and spares connections" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(0, 300)?
+        Programs.listen("/v_52")
+        let oldest = Programs.dial()
+        let next = Programs.dial()
+        r.host()
+        for i in 0..MAX_CONNECTIONS - 2 { r.send(Header { src_port: i.to_u32(), ..packet(OP_REQUEST, 52) })? }
+        assert Programs.is_open(oldest)
+        r.send(Header { src_port: 5000, ..packet(OP_REQUEST, 52) })?
+        assert !Programs.is_open(oldest) && Programs.is_open(next)
+        r.send(Header { src_port: 5001, ..packet(OP_REQUEST, 52) })?
+        assert !Programs.is_open(next)
+        r.send(Header { src_port: 5002, ..packet(OP_REQUEST, 52) })?
+        let late = Programs.dial()
+        r.host()
+        assert !Programs.is_open(late)
+        assert Programs.count_open() == MAX_CONNECTIONS
+        assert r.v.resets.len() == 1
+    }
+}
+
+test "a response nobody asked for changes nothing" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(0, 300)?
+        let s = Programs.dial()
+        Programs.say(s, "CONNECT 70\n")
+        r.host()
+        // The guest guessed the port before it saw the request.
+        r.send(Header { src_port: 70, ..packet(OP_RESPONSE, 1 << 30) })?
+        assert Programs.hear(s, 100) == ""
+        r.offer(2, 300)?
+        assert r.ops()? == [OP_REQUEST]
+    }
+}
+
+test "a device reset closes everything, and clients from before the boot are served" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(4, 300)?
+        let _ = r.open()?
+        let _ = Programs.dial()
+        r.host()
+        r.v.on_store(mut r.d, .Reset, r.now)
+        assert Programs.count_open() == 0
+        r.d.status = 0
+        let early = Programs.dial()
+        r.host()
+        r.d.status = 0xf
+        r.v.on_store(mut r.d, .Activate, r.now)
+        Programs.say(early, "CONNECT 9\n")
+        r.host()
+        assert r.ops()? == [OP_REQUEST]
+    }
+}
+
+test "after a transport reset nothing arrives until the guest confirms" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(4, 300)?
+        assert !r.v.announce_reset(mut r.d)
+        vmm.Ram.write(BUFFERS, [1, 1, 1, 1])?
+        offer_at(EVENTS, 0, BUFFERS + 0xf000, 4, true)?
+        assert r.v.announce_reset(mut r.d)
+        assert vmm.Ram.load32(BUFFERS + 0xf000)? == 0
+        r.send(packet(OP_REQUEST, 53))?
+        assert r.ops()? == []
+        r.v.on_store(mut r.d, .Notify { queue: EVENTS }, r.now)
+        assert r.ops()? == [OP_RST]
+    }
+}
+
+test "the guest confirms a transport reset even if it had room for more events" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(4, 300)?
+        r.d.queues[EVENTS].event_index = true
+        for i in 0..3u16 { offer_at(EVENTS, i, BUFFERS + 0xf000 + i.to_u64() * 4, 4, true)? }
+        assert r.v.announce_reset(mut r.d)
+        let q = r.d.queues[EVENTS]
+        assert vmm.Ram.load16(q.used + 4 + q.size.to_u64() * 8)? == 3
+    }
+}
+
+test "a restored device has no connections and waits for the guest to know" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Irq.Count, Streams.Fake } {
+        let r = rig(4, 300)?
+        let _ = r.open()?
+        offer_at(EVENTS, 0, BUFFERS + 0xf000, 4, true)?
+        let saved = r.v.save(mut r.d)
+        assert Programs.count_open() == 0
+        r.v.restore(saved)
+        r.send(packet(OP_REQUEST, 53))?
+        assert r.ops()? == []
+        r.v.on_store(mut r.d, .Notify { queue: EVENTS }, r.now)
+        assert r.ops()? == [OP_RST]
+    }
+}

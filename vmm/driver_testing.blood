@@ -1,0 +1,98 @@
+/// A driver's side of a virtio device, and hosts that only take notes, for
+/// testing whole models.
+namespace vmm.testing
+
+/// Queue `q` takes 0x3000 bytes from `RINGS + q * 0x3000`; `DATA` is free for buffers.
+pub const RINGS: u64 = 0x8000_0000
+pub const DATA: u64 = RINGS + 0x2_0000
+pub const RING_MEMORY: u64 = 0x4_0000
+
+const QUEUE_SIZE: u64 = 8
+
+/// One buffer of a request: guest address, length, and whether the device writes it.
+@derive(Copy)
+pub struct Buffer { pub at: u64, pub len: u32, pub write: bool = false }
+
+priv fn ring(q: u64) -> u64 { RINGS + q * 0x3000 }
+
+/// Accepts the features in `accept` and makes `d` ready to use. Returns what
+/// the last store asked for.
+pub fn start(mut d: vmm.virtio.Device, accept: u64) -> vmm.virtio.Event {
+    let _ = d.store(0x70, 4, 3)
+    for page in 0..2u64 {
+        let _ = d.store(0x24, 4, page)
+        let _ = d.store(0x20, 4, accept >> (page * 32) & 0xffff_ffff)
+    }
+    let _ = d.store(0x70, 4, 11)
+    for q in 0..d.queues.len() {
+        let _ = d.store(0x30, 4, q)
+        let _ = d.store(0x38, 4, QUEUE_SIZE)
+        let _ = d.store(0x80, 4, ring(q))
+        let _ = d.store(0x90, 4, ring(q) + 0x1000)
+        let _ = d.store(0xa0, 4, ring(q) + 0x2000)
+        let _ = d.store(0x44, 4, 1)
+    }
+    d.store(0x70, 4, 15)
+}
+
+/// Queues one request of at most `QUEUE_SIZE` buffers on `q`, from descriptor
+/// `head` on.
+pub fn submit(q: u64, head: u64, buffers: [Buffer]) needs { vmm.Ram } fails { vmm.BadAddress } {
+    for i in 0..buffers.len() {
+        let b = buffers[i]
+        let more: u64 = if i + 1 < buffers.len() { 1 } else { 0 }
+        let flags = more | if b.write { 2 } else { 0 }
+        let words = std.bytes.Bytes.zeroed(16)
+        words.put_u64_le(0, b.at)
+        words.put_u64_le(8, b.len.to_u64() | flags << 32 | (head + i + 1) << 48)
+        vmm.Ram.write(ring(q) + (head + i) * 16, words.view_of())?
+    }
+    let next = vmm.Ram.load16(ring(q) + 0x1002)?
+    vmm.Ram.store16(ring(q) + 0x1004 + next.to_u64() % QUEUE_SIZE * 2, head.to_u16())?
+    vmm.Ram.store16(ring(q) + 0x1002, next.wrapping_add(1))?
+}
+
+/// How many requests `q` has had answered.
+pub fn answered(q: u64) -> u16 needs { vmm.Ram } fails { vmm.BadAddress } { vmm.Ram.load16(ring(q) + 0x2002)? }
+
+/// The head and length of `q`'s `n`th answer.
+pub fn answer(q: u64, n: u64) -> (u32, u32) needs { vmm.Ram } fails { vmm.BadAddress } {
+    let entry = ring(q) + 0x2004 + n % QUEUE_SIZE * 8
+    (vmm.Ram.load32(entry)?, vmm.Ram.load32(entry + 4)?)
+}
+
+/// What the host was asked to do, in order.
+@derive(Copy, Eq, Show)
+pub enum Asked { Discard { at: u64, len: u64 }, Attach { at: u64 }, Detach { at: u64 }, Flush }
+
+pub shareable service Notes {
+    fn asked() -> Vec<Asked>
+    /// Makes the host refuse slot changes from now on.
+    fn refuse() -> ()
+}
+
+/// A host that agrees to everything until told to refuse.
+pub layer Notes.Host(): vmm.Reclaim, vmm.Slots, vmm.Disk, Notes {
+    let log: std.sync.Mutex<Vec<Asked>> = no_notes()
+    let refusing: std.sync.Mutex<bool> = agreeable()
+    fn discard(at: u64, len: u64) -> () fails { vmm.BadAddress } { log.with { mut l => l.push(.Discard { at, len }) } }
+    fn attach(at: u64) -> () fails { vmm.SlotRefused } {
+        if (refusing.with { mut r => r }) { fail vmm.SlotRefused { at } }
+        log.with { mut l => l.push(.Attach { at }) }
+    }
+    fn detach(at: u64) -> () fails { vmm.SlotRefused } {
+        if (refusing.with { mut r => r }) { fail vmm.SlotRefused { at } }
+        log.with { mut l => l.push(.Detach { at }) }
+    }
+    fn read(_disk: vmm.DiskId, _offset: u64, _into: [vmm.virtio.Segment]) -> () fails { vmm.DiskError } {}
+    fn write(_disk: vmm.DiskId, _offset: u64, _from: [vmm.virtio.Segment]) -> () fails { vmm.DiskError } {}
+    fn flush(_disk: vmm.DiskId) -> () fails { vmm.DiskError } {
+        if (refusing.with { mut r => r }) { fail vmm.DiskError.Failed }
+        log.with { mut l => l.push(.Flush) }
+    }
+    fn asked() -> Vec<Asked> { log.with { mut l => l.clone() } }
+    fn refuse() -> () { refusing.with { mut r => { r = true } } }
+}
+
+priv fn no_notes() -> std.sync.Mutex<Vec<Asked>> { std.sync.Mutex.new(Vec.new<Asked>()) }
+priv fn agreeable() -> std.sync.Mutex<bool> { std.sync.Mutex.new(false) }

@@ -1,0 +1,83 @@
+namespace vmm.x86
+
+priv fn adds_up(data: [u8]) -> bool { balance(data) == 0 }
+
+test "AML as Firecracker's own tests expect it" {
+    let a = Aml.new()
+    a.device("_SB_.COM1") { mut a =>
+        a.name("_HID")
+        a.eisa_id("PNP0501")
+        a.resources() { mut a =>
+            a.interrupt(4)
+            a.ports(0x3f8, 8)
+        }
+    }
+    let expected = b"\x5b\x82\x30\x2e_SB_COM1\x08_HID\x0c\x41\xd0\x05\x01\x08_CRS\x11\x16\x0a\x13\x89\x06\x00\x03\x01\x04\x00\x00\x00\x47\x01\xf8\x03\xf8\x03\x01\x08\x79\x00"
+    assert a.finish() == expected
+    let m = Aml.new()
+    m.resources() { mut m => m.registers(0xe800_0000, 0x1000_0000) }
+    assert m.finish() == b"\x08_CRS\x11\x11\x0a\x0e\x86\x09\x00\x01\x00\x00\x00\xe8\x00\x00\x00\x10\x79\x00"
+}
+
+priv fn length_of(len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_length(mut out, len)
+    out.into_vec()
+}
+
+test "package lengths count themselves" {
+    assert length_of(0) == [1]
+    assert length_of(62) == [63]
+    // 65 bytes in all: 1 and 4 << 4.
+    assert length_of(63) == [0x41, 4]
+    assert length_of(4093) == [0x4f, 0xff]
+    // 4097 bytes: 1 and 0x100 << 4.
+    assert length_of(4094) == [0x81, 0x00, 0x01]
+    assert length_of((1 << 20) - 4) == [0x8f, 0xff, 0xff]
+    assert length_of((1 << 20) - 3) == [0xc1, 0x00, 0x00, 0x01]
+}
+
+test "every table adds up to zero and points at the next" {
+    let devices = AcpiDevices { virtio: 19, vmgenid: .Some(Notifier { at: 0xd_fff0, line: 5 }), vmclock: .Some(Notifier { at: 0xd_e000, line: 6 }) }
+    let (t, xsdt) = acpi_tables(0x1000, 32, devices)
+    let at: u64 = 0
+    let names = std.bytes.Bytes.new()
+    while at < t.len() {
+        let len = std.bytes.load_u32_le(t, at + 4).to_u64()
+        assert adds_up(t[at..at + len])
+        names.push_bytes(t[at..at + 4])
+        at += len
+    }
+    assert names.into_vec() == b"DSDTFACPAPICMCFGXSDT"
+    let last = t[xsdt - 0x1000..]
+    assert last[0..4].to_vec() == b"XSDT"
+    let fadt = std.bytes.load_u64_le(last, 36) - 0x1000
+    assert t[fadt..fadt + 4].to_vec() == b"FACP"
+    assert std.bytes.load_u64_le(t, fadt + 140) == 0x1000
+    // The most vCPUs and devices still fit in front of the root.
+    assert mp_table(0, 32).len() + t.len() < SYSTEM_SIZE - 0x2000
+}
+
+test "the root pointer has both checksums" {
+    let r = rsdp(0x1234)
+    assert r.len() == 36 && adds_up(r[0..20]) && adds_up(r)
+    assert std.bytes.load_u64_le(r, 24) == 0x1234
+}
+
+test "the MP table describes the processors and lines" {
+    let t = mp_table(0x9_fc00, 2)
+    assert t[0..4].to_vec() == b"_MP_" && adds_up(t[0..16])
+    assert std.bytes.load_u32_le(t, 4) == 0x9_fc10
+    let table = t[16..]
+    assert table[0..4].to_vec() == b"PCMP" && adds_up(table)
+    assert std.bytes.load_u16_le(table, 4).to_u64() == table.len()
+    // Two processors, a bus, an I/O APIC, 24 lines and two local inputs.
+    assert std.bytes.load_u16_le(table, 34) == 30
+    assert table.len() == 44 + 2 * 20 + 28 * 8
+}
+
+test "the generation devices sit where Firecracker's do" {
+    let d = AcpiDevices.after(vmm.Places.x86().slots)
+    assert d.vmgenid == .Some(Notifier { at: 0xd_fff0, line: LAST_IRQ - 1 })
+    assert d.vmclock == .Some(Notifier { at: 0xd_e000, line: LAST_IRQ })
+}

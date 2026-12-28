@@ -1,0 +1,6 @@
+namespace vmm
+
+test "an instance id can't leave its folder" {
+    for id in ["a", "551e7604-e35c-42b3-b825-416853441234", "-"] { assert is_instance_id(id) }
+    for id in ["", "..", "a/b", "a b", "a_b", "a\0", "é", "x".repeat(65)] { assert !is_instance_id(id) }
+}

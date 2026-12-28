@@ -1,0 +1,129 @@
+namespace vmm.hotplug
+
+const LINE: u32 = 9
+const AT: u64 = 0x80_0000_0000
+const BLOCK: u64 = 2 << 20
+const SLOT: u64 = 128 << 20
+
+priv fn accepted() -> u64 { vmm.virtio.F_VERSION_1 | F_UNPLUGGED_INACCESSIBLE }
+
+/// Sends one request and returns the response's type and state.
+priv fn ask(mut h: Hotplug, mut d: vmm.virtio.Device, kind: u16, at: u64, count: u16) -> (u16, u16) needs { vmm.Ram, vmm.Irq, vmm.Reclaim, vmm.Slots } fails { vmm.BadAddress } {
+    let request = std.bytes.Bytes.zeroed(REQUEST_SIZE)
+    request.put_u16_le(0, kind)
+    request.put_u64_le(8, at)
+    request.put_u16_le(16, count)
+    vmm.Ram.write(vmm.testing.DATA, request.view_of())?
+    vmm.testing.submit(0, 0, [.{ at: vmm.testing.DATA, len: 24 }, .{ at: vmm.testing.DATA + 64, len: 10, write: true }])?
+    h.handle(mut d, .Notify { queue: 0 })
+    (vmm.Ram.load16(vmm.testing.DATA + 64)?, vmm.Ram.load16(vmm.testing.DATA + 72)?)
+}
+
+test "sizes are checked like Firecracker's" {
+    Config { total_size_mib: 1024 }.validate()?
+    assert (try Config { total_size_mib: 1024, block_size_mib: 1 }.validate()) is .Err(.BlockTooSmall)
+    assert (try Config { total_size_mib: 1024, block_size_mib: 0 }.validate()) is .Err(.BlockTooSmall)
+    assert (try Config { total_size_mib: 1024, block_size_mib: 6 }.validate()) is .Err(.BlockNotPowerOfTwo)
+    assert (try Config { total_size_mib: 1024, slot_size_mib: 64 }.validate()) is .Err(.SlotTooSmall)
+    assert (try Config { total_size_mib: 1024, slot_size_mib: 129 }.validate()) is .Err(.SlotNotBlocks { .. })
+    assert (try Config { total_size_mib: 64 }.validate()) is .Err(.TotalTooSmall { .. })
+    assert (try Config { total_size_mib: 200 }.validate()) is .Err(.TotalNotSlots { .. })
+}
+
+test "configuration and status use Firecracker's JSON" {
+    let c = std.json.decode<Config>(r#"{"total_size_mib":1024}"#)?
+    assert c == Config { total_size_mib: 1024, block_size_mib: 2, slot_size_mib: 128 }
+    assert (try std.json.decode<Config>(r#"{"block_size_mib":2}"#)) is .Err(_)
+    let (_, h) = Hotplug.new(c, AT, LINE)
+    assert std.json.encode(h.status()) == r#"{"block_size_mib":2,"total_size_mib":1024,"slot_size_mib":128,"plugged_size_mib":0,"requested_size_mib":0}"#
+}
+
+test "slots are attached with their first block and detached with their last" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.testing.Notes.Host() } {
+        let (d, h) = Hotplug.new(Config { total_size_mib: 512 }, AT, LINE)
+        assert (try h.resize(mut d, 128)) is .Err(.NotActive)
+        let event = vmm.testing.start(mut d, accepted())
+        h.handle(mut d, event)
+        h.resize(mut d, 256)?
+        assert d.load(0x130, 4) == 256 << 20
+        // Two blocks on each side of a slot boundary.
+        assert ask(mut h, mut d, PLUG, AT + SLOT - 2 * BLOCK, 4)? == (ACK, 0)
+        assert vmm.testing.Notes.asked() == [.Attach { at: AT }, .Attach { at: AT + SLOT }]
+        assert h.status().plugged_size_mib == 8
+        assert d.load(0x128, 4) == 8 << 20
+        assert ask(mut h, mut d, STATE, AT + SLOT - 2 * BLOCK, 4)? == (ACK, ALL_PLUGGED)
+        assert ask(mut h, mut d, STATE, AT, 1)? == (ACK, ALL_UNPLUGGED)
+        assert ask(mut h, mut d, STATE, AT, 64)? == (ACK, MIXED)
+        // One block of the first slot goes, then the other takes the slot along.
+        assert ask(mut h, mut d, UNPLUG, AT + SLOT - 2 * BLOCK, 1)?.0 == ACK
+        assert ask(mut h, mut d, UNPLUG, AT + SLOT - BLOCK, 1)?.0 == ACK
+        assert vmm.testing.Notes.asked()[2..].to_vec() == [.Discard { at: AT + SLOT - 2 * BLOCK, len: BLOCK }, .Detach { at: AT }]
+        assert ask(mut h, mut d, UNPLUG_ALL, 0, 0)?.0 == ACK
+        assert vmm.testing.Notes.asked()[4..].to_vec() == [.Detach { at: AT + SLOT }]
+        assert h.status().plugged_size_mib == 0
+        // Nothing is usable now, not even to look at.
+        assert ask(mut h, mut d, STATE, AT, 1)?.0 == ERROR
+    }
+}
+
+test "the guest gets no more than the host asked for" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.testing.Notes.Host() } {
+        let (d, h) = Hotplug.new(Config { total_size_mib: 512 }, AT, LINE)
+        let _ = vmm.testing.start(mut d, accepted())
+        assert ask(mut h, mut d, PLUG, AT, 1)?.0 == ERROR
+        assert (try h.resize(mut d, 3)) is .Err(.InvalidSize { .. })
+        assert (try h.resize(mut d, 514)) is .Err(.InvalidSize { .. })
+        assert (try h.resize(mut d, 0xffff_fffe)) is .Err(.InvalidSize { .. })
+        h.resize(mut d, 4)?
+        assert ask(mut h, mut d, PLUG, AT, 3)?.0 == ERROR
+        assert ask(mut h, mut d, PLUG, AT, 2)?.0 == ACK
+        assert ask(mut h, mut d, PLUG, AT + 2 * BLOCK, 1)?.0 == ERROR
+        // Twice the same block, and unplugging what isn't there.
+        assert ask(mut h, mut d, PLUG, AT, 1)?.0 == ERROR
+        assert ask(mut h, mut d, UNPLUG, AT + BLOCK, 2)?.0 == ERROR
+        assert h.status().plugged_size_mib == 4
+    }
+}
+
+test "hostile ranges and requests change nothing" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.testing.Notes.Host() } {
+        let (d, h) = Hotplug.new(Config { total_size_mib: 512 }, AT, LINE)
+        let _ = vmm.testing.start(mut d, accepted())
+        h.resize(mut d, 128)?
+        for kind in [PLUG, UNPLUG, STATE, 4u16, 0xffff] {
+            for (at, count) in [(AT + 1, 1u16), (AT - BLOCK, 1), (0u64, 1), (AT, 0), (AT, 65), (AT, 0xffff), (AT + SLOT, 1), (AT + SLOT - BLOCK, 2), (0xffff_ffff_ffe0_0000, 2)] {
+                assert ask(mut h, mut d, kind, at, count)?.0 == ERROR
+            }
+        }
+        // A short request and a response with no room are answered empty.
+        vmm.testing.submit(0, 0, [.{ at: vmm.testing.DATA, len: 23 }, .{ at: vmm.testing.DATA + 64, len: 10, write: true }])?
+        vmm.testing.submit(0, 2, [.{ at: vmm.testing.DATA, len: 24 }, .{ at: vmm.testing.DATA + 64, len: 9, write: true }])?
+        vmm.testing.submit(0, 4, [.{ at: 0, len: 24 }, .{ at: vmm.testing.DATA + 64, len: 10, write: true }])?
+        let before = vmm.testing.answered(0)?
+        h.handle(mut d, .Notify { queue: 0 })
+        assert vmm.testing.answered(0)? == before + 3
+        assert vmm.testing.answer(0, before.to_u64() + 2)? == (4, 0)
+        assert vmm.testing.Notes.asked().is_empty()
+        assert d.is_active()
+    }
+}
+
+test "memory the host refuses isn't counted as plugged" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.testing.Notes.Host() } {
+        let (d, h) = Hotplug.new(Config { total_size_mib: 512 }, AT, LINE)
+        let _ = vmm.testing.start(mut d, accepted())
+        h.resize(mut d, 128)?
+        vmm.testing.Notes.refuse()
+        assert ask(mut h, mut d, PLUG, AT, 1)?.0 == ERROR
+        assert h.status().plugged_size_mib == 0
+    }
+}
+
+test "a driver that might read unplugged memory is turned away" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.testing.Notes.Host() } {
+        let (d, h) = Hotplug.new(Config { total_size_mib: 512 }, AT, LINE)
+        let event = vmm.testing.start(mut d, vmm.virtio.F_VERSION_1)
+        h.handle(mut d, event)
+        assert d.load(0x70, 4) & 64 != 0
+    }
+}

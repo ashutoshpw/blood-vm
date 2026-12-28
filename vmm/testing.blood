@@ -1,0 +1,50 @@
+/// Fakes for testing device models without a host.
+namespace vmm.testing
+
+/// Guest memory in a plain buffer: `size` bytes at guest address `base`.
+pub layer vmm.Ram.Memory(base: u64, size: u64): vmm.Ram {
+    let bytes: std.sync.Mutex<std.bytes.Bytes> = zeroed(size)
+    fn load16(at: u64) -> u16 fails { vmm.BadAddress } { let i = aligned(base, size, at, 2)?; bytes.with { mut b => std.bytes.load_u16_le(b.view_of(), i) } }
+    fn load32(at: u64) -> u32 fails { vmm.BadAddress } { let i = aligned(base, size, at, 4)?; bytes.with { mut b => std.bytes.load_u32_le(b.view_of(), i) } }
+    fn load64(at: u64) -> u64 fails { vmm.BadAddress } { let i = aligned(base, size, at, 8)?; bytes.with { mut b => std.bytes.load_u64_le(b.view_of(), i) } }
+    fn store16(at: u64, value: u16) -> () fails { vmm.BadAddress } { let i = aligned(base, size, at, 2)?; bytes.with { mut b => b.put_u16_le(i, value) } }
+    fn store32(at: u64, value: u32) -> () fails { vmm.BadAddress } { let i = aligned(base, size, at, 4)?; bytes.with { mut b => b.put_u32_le(i, value) } }
+    fn read(at: u64, mut out: [u8]) -> () fails { vmm.BadAddress } {
+        let i = place(base, size, at, out.len())?
+        let n = out.len()
+        let copy = bytes.with { mut b => b.view_of()[i..i + n].to_vec() }
+        let _ = std.slice.copy_from(mut out, copy)
+    }
+    fn write(at: u64, data: [u8]) -> () fails { vmm.BadAddress } {
+        let i = place(base, size, at, data.len())?
+        bytes.with { mut b => b.copy_from_slice(i, data, 0, data.len()) }
+    }
+}
+
+priv fn zeroed(size: u64) -> std.sync.Mutex<std.bytes.Bytes> { std.sync.Mutex.new(std.bytes.Bytes.zeroed(size)) }
+priv fn no_interrupts() -> std.sync.Mutex<Map<u32, u64>> { std.sync.Mutex.new(Map.new<u32, u64>()) }
+priv fn no_registers() -> std.sync.Mutex<Map<u64, u32>> { std.sync.Mutex.new(Map.new<u64, u32>()) }
+
+priv fn place(base: u64, size: u64, at: u64, len: u64) -> u64 fails { vmm.BadAddress } {
+    if at < base || len > size || at - base > size - len { fail vmm.BadAddress { at, len } }
+    at - base
+}
+
+priv fn aligned(base: u64, size: u64, at: u64, len: u64) -> u64 fails { vmm.BadAddress } {
+    if at % len != 0 { fail vmm.BadAddress { at, len } }
+    place(base, size, at, len)?
+}
+
+/// Counts raised interrupts per line and keeps what registers were shown.
+pub shareable service Interrupts {
+    fn count(line: u32) -> u64
+    fn shown(line: u32, at: u64) -> Option<u32>
+}
+pub layer Irq.Count(): vmm.Irq, Interrupts {
+    let raised: std.sync.Mutex<Map<u32, u64>> = no_interrupts()
+    let panel: std.sync.Mutex<Map<u64, u32>> = no_registers()
+    fn raise(line: u32) -> () { raised.with { mut m => m.insert(line, (m.get(line) ?? 0) + 1) } }
+    fn show(line: u32, at: u64, word: u32) -> () { panel.with { mut m => m.insert(line.to_u64() << 32 | at, word) } }
+    fn count(line: u32) -> u64 { raised.with { mut m => m.get(line) ?? 0 } }
+    fn shown(line: u32, at: u64) -> Option<u32> { panel.with { mut m => m.lookup(line.to_u64() << 32 | at) } }
+}

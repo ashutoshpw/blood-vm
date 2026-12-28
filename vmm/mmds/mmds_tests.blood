@@ -1,0 +1,282 @@
+namespace vmm.mmds
+
+const KEY: [u8; 32] = [7; 32]
+const SECOND: u64 = 1_000_000_000
+
+const DATA: str = r#"{"name": {"second": "Doe", "first": "John"}, "age": 43, "phones": {"home": {"UK": "+44", "RO": "+40"}, "mobile": "+4423"}, "list": ["a", {"b": 1.5}], "a/b~": "odd", "empty": {}, "on": true}"#
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+priv fn service(version: Version, imds_compat: bool) -> Mmds fails { std.json.Bad, Error } {
+    let m = Mmds.new(KEY, DEFAULT_LIMIT)
+    m.configure(Config { version, imds_compat, network_interfaces: [] }, "vm")
+    m.put(json(DATA)?)?
+    m
+}
+
+/// Sends one request that must be complete and returns the response.
+priv fn Mmds.ask(mut m: Mmds, request: str, now: u64) -> str {
+    match m.answer(request, now) {
+        .Some(a) => std.text.from_utf8_lossy(a.response)
+        .None => "incomplete"
+    }
+}
+
+priv fn body(response: str) -> str {
+    let at = response.find("\r\n\r\n") ?? response.len()
+    response[std.num.min(at + 4, response.len())..response.len()].clone()
+}
+
+priv fn status(response: str) -> str { response.split(" ")[1].clone() }
+
+priv fn Mmds.read(mut m: Mmds, path: str, headers: str) -> str { body(m.ask("GET $path HTTP/1.1\r\n$headers\r\n", 0)) }
+
+test "the config follows Firecracker's vocabulary" {
+    let c = std.json.decode<Config>(r#"{"version":"V2","network_interfaces":["eth0"],"ipv4_address":"169.254.170.2","imds_compat":true}"#)?
+    assert c.version is .V2 && c.imds_compat && !c.disable_host_get
+    assert c.address(["eth0", "eth1"])? == 0xa9fe_aa02
+    let plain = std.json.decode<Config>(r#"{"network_interfaces":["eth0"]}"#)?
+    assert plain.version is .V1 && !plain.imds_compat
+    assert plain.address(["eth0"])? == DEFAULT_ADDRESS
+    assert (try std.json.decode<Config>("{}")).is_err()
+    assert (try std.json.decode<Config>(r#"{"network_interfaces":[],"nope":1}"#)).is_err()
+    assert (try std.json.decode<Config>(r#"{"network_interfaces":[],"version":"V3"}"#)).is_err()
+}
+
+test "the config is checked against the interfaces and the link-local range" {
+    let c = Config { network_interfaces: ["eth0"] }
+    for bad in ["", "1.1.1.1", "169.254.0.10", "169.254.255.1", "169.254.1", "169.254.1.256", "nope"] {
+        c.ipv4_address = .Some(bad.clone())
+        assert (try c.address(["eth0"])) is .Err(.Address)
+    }
+    c.ipv4_address = .Some("169.254.1.0")
+    assert c.address(["eth0"])? == 0xa9fe_0100
+    assert (try c.address(["eth1"])) is .Err(.UnknownInterface)
+    c.network_interfaces = []
+    assert (try c.address(["eth1"])) is .Err(.NoInterface)
+}
+
+test "patch merges as RFC 7396 says" {
+    let m = Mmds.new(KEY, DEFAULT_LIMIT)
+    assert m.get()? == "{}"
+    assert (try m.patch(json("{}")?)) is .Err(.NotInitialized)
+    // Target, patch and result, mostly from the RFC's appendix.
+    let cases = [
+        (r#"{"a":"b"}"#, r#"{"a":"c"}"#, r#"{"a":"c"}"#),
+        (r#"{"b":"x"}"#, r#"{"a":"c"}"#, r#"{"a":"c","b":"x"}"#),
+        (r#"{"a":"b"}"#, r#"{"a":null}"#, "{}"),
+        (r#"{"a":["b"]}"#, r#"{"a":"c"}"#, r#"{"a":"c"}"#),
+        (r#"{"a":{"b":"c"}}"#, r#"{"a":{"b":"d","c":null}}"#, r#"{"a":{"b":"d"}}"#),
+        (r#"{"a":[{"b":"c"}]}"#, r#"{"a":[1]}"#, r#"{"a":[1]}"#),
+        (r#"["a","b"]"#, r#"["c",null]"#, r#"["c",null]"#),
+        (r#"{"a":"b"}"#, "null", "{}"),
+        (r#"{"e":null}"#, r#"{"a":1}"#, r#"{"a":1,"e":null}"#),
+        ("[1,2]", r#"{"a":"b","c":null}"#, r#"{"a":"b"}"#),
+        ("{}", r#"{"a":{"bb":{"ccc":null}}}"#, r#"{"a":{"bb":{}}}"#),
+    ]
+    for case in cases {
+        m.put(json(case.0)?)?
+        m.patch(json(case.1)?)?
+        assert m.get()? == case.2
+    }
+}
+
+test "objects come out sorted, and the last of equal keys wins" {
+    let m = Mmds.new(KEY, DEFAULT_LIMIT)
+    m.put(json(r#"{"b":[{"z":1,"y":2}],"a":1,"b":[{"z":3,"y":4}]}"#)?)?
+    assert m.get()? == r#"{"a":1,"b":[{"y":4,"z":3}]}"#
+}
+
+test "the store refuses to outgrow its limit and keeps what it had" {
+    let m = Mmds.new(KEY, 10)
+    m.put(json(r#"{"a":"bc"}"#)?)?
+    assert (try m.put(json(r#"{"a":"bcd"}"#)?)) is .Err(.TooLarge)
+    assert (try m.patch(json(r#"{"b":1}"#)?)) is .Err(.TooLarge)
+    assert m.get()? == r#"{"a":"bc"}"#
+    m.patch(json(r#"{"a":null,"b":1234}"#)?)?
+    assert m.get()? == r#"{"b":1234}"#
+}
+
+test "the host's view can be turned off" {
+    let m = service(.V1, false)?
+    m.configure(Config { network_interfaces: [], disable_host_get: true }, "vm")
+    assert (try m.get()) is .Err(.GetDisabled)
+    assert m.read("/age", "Accept: application/json\r\n") == "43"
+}
+
+test "a response looks the way Firecracker writes it" {
+    let m = service(.V1, false)?
+    assert m.ask("GET /name/first HTTP/1.0\r\n\r\n", 0)
+        == "HTTP/1.0 200 \r\nServer: Firecracker API\r\nConnection: keep-alive\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nJohn"
+    assert m.ask("GET /name/first HTTP/1.1\r\nAccept: application/json\r\n\r\n", 0)
+        == "HTTP/1.1 200 \r\nServer: Firecracker API\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: 6\r\n\r\n\"John\""
+}
+
+test "IMDS format lists objects and gives strings bare" {
+    let m = service(.V1, false)?
+    assert m.read("/", "") == "a/b~\nage\nempty/\nlist\nname/\non\nphones/"
+    assert m.read("/phones", "") == "home/\nmobile"
+    assert m.read("/phones/", "") == "home/\nmobile"
+    assert m.read("//phones///home/UK", "") == "+44"
+    assert m.read("/empty", "") == ""
+    assert m.read("/a~1b~0", "") == "odd"
+    assert m.read("/list/0", "") == "a"
+    assert m.read("http://169.254.169.254/name/first", "Accept: */*\r\n") == "John"
+    for path in ["/age", "/on", "/list"] {
+        assert status(m.ask("GET $path HTTP/1.1\r\n\r\n", 0)) == "501"
+        assert m.read(path, "") == "Cannot retrieve value. The value has an unsupported type."
+    }
+}
+
+test "JSON format gives any subtree, unless compatibility forbids it" {
+    let accept = "accept:application/json\r\n"
+    let m = service(.V1, false)?
+    assert m.read("/phones", accept) == r#"{"home":{"RO":"+40","UK":"+44"},"mobile":"+4423"}"#
+    assert m.read("/list", accept) == r#"["a",{"b":1.5}]"#
+    assert m.read("/list/1/b", accept) == "1.5"
+    let compatible = service(.V1, true)?
+    assert compatible.read("/name", accept) == "first\nsecond"
+}
+
+test "paths that name nothing are not found" {
+    let m = service(.V1, false)?
+    for path in ["/nope", "/name/first/x", "/list/2", "/list/00", "/list/+1", "/list/99999999999999999999999", "/name//first/x/"] {
+        assert status(m.ask("GET $path HTTP/1.1\r\n\r\n", 0)) == "404"
+        assert m.read(path, "") == "Resource not found: $path."
+    }
+    let empty = Mmds.new(KEY, DEFAULT_LIMIT)
+    assert empty.read("/a", "") == "Resource not found: /a."
+    assert empty.read("/", "Accept: application/json\r\n") == "null"
+}
+
+test "V2 needs a token and V1 only counts its absence" {
+    let v1 = service(.V1, false)?
+    assert v1.read("/name/first", "") == "John"
+    assert v1.read("/name/first", "X-metadata-token: junk\r\n") == "John"
+    assert v1.rx_no_token == 1 && v1.rx_invalid_token == 1
+
+    let m = service(.V2, false)?
+    let none = m.ask("GET /name/first HTTP/1.1\r\n\r\n", 0)
+    assert status(none) == "401"
+    assert body(none) == "No MMDS token provided. Use `X-metadata-token` or `X-aws-ec2-metadata-token` header to specify the session token."
+    let bad = m.ask("GET /name/first HTTP/1.1\r\nX-metadata-token: junk\r\n\r\n", 0)
+    assert status(bad) == "401" && body(bad) == "MMDS token not valid."
+    assert m.rx_no_token == 1 && m.rx_invalid_token == 1
+
+    let issued = m.ask("PUT /latest/api/token HTTP/1.1\r\nX-aws-ec2-metadata-token-ttl-seconds: 60\r\n\r\n", 0)
+    assert status(issued) == "200" && issued.contains("\r\nX-aws-ec2-metadata-token-ttl-seconds: 60\r\n")
+    let token = body(issued)
+    assert token.len() == 48
+    assert m.read("/name/first", "X-aws-ec2-metadata-token: $token\r\n") == "John"
+    assert m.read("/name/first", "x-METADATA-token:$token\r\n") == "John"
+    let late = m.ask("GET / HTTP/1.1\r\nX-metadata-token: $token\r\n\r\n", 60 * SECOND)
+    assert status(late) == "401"
+}
+
+test "a token is good for its owner, unaltered, until it expires" {
+    let t = Tokens { key: KEY, owner: "microvmid=a" }
+    let token = t.issue(2, 5 * SECOND)?
+    assert t.accept(token, 5 * SECOND)
+    assert t.accept(token, 7 * SECOND - 1)
+    assert !t.accept(token, 7 * SECOND)
+    assert t.issue(2, 5 * SECOND)? != token
+    let raw = std.enc.base64_decode_vec(token, .Standard)?
+    for i in 0..raw.len() {
+        raw[i] ^= 1
+        assert !t.accept(std.enc.base64_str(raw, .Standard), 5 * SECOND)
+        raw[i] ^= 1
+    }
+    for bad in ["", "=", "AAAA", token[0..44].clone(), "${token}AAAA", "a".repeat(71), "a".repeat(100000)] { assert !t.accept(bad, 0) }
+    let other = Tokens { key: KEY, owner: "microvmid=b" }
+    assert !other.accept(token, 5 * SECOND)
+    let rekeyed = Tokens { key: [8; 32], owner: "microvmid=a" }
+    assert !rekeyed.accept(token, 5 * SECOND)
+}
+
+test "bad token requests are refused in Firecracker's words" {
+    let m = service(.V2, false)?
+    let ttl = "X-metadata-token-ttl-seconds"
+    let cases = [
+        ("/latest/api/token", "", "400", "Token time to live value not found. Use `X-metadata-token-ttl-seconds` or `X-aws-ec2-metadata-token-ttl-seconds` header to specify the token's lifetime."),
+        ("/latest/api/token", "$ttl: 0\r\n", "400", "Invalid time to live value provided for token: 0. Please provide a value between 1 and 21600."),
+        ("/latest/api/token", "$ttl: 21601\r\n", "400", "Invalid time to live value provided for token: 21601. Please provide a value between 1 and 21600."),
+        ("/latest/api/token", "$ttl: 4294967296\r\n", "400", "Invalid header. Reason: Invalid value. Key:$ttl; Value:4294967296"),
+        ("/latest/api/token", "$ttl: -1\r\n", "400", "Invalid header. Reason: Invalid value. Key:$ttl; Value:-1"),
+        ("/latest/api/toke", "$ttl: 60\r\n", "404", "Resource not found: /latest/api/toke."),
+        ("/latest/api/token", "$ttl: 60\r\nX-Forwarded-For: foo\r\n", "400", "Invalid header. Reason: Unsupported header name. Key: X-Forwarded-For"),
+    ]
+    for case in cases {
+        let response = m.ask("PUT ${case.0} HTTP/1.1\r\n${case.1}\r\n", 0)
+        assert status(response) == case.2
+        assert body(response) == case.3
+    }
+    assert status(m.ask("PUT //latest//api/token HTTP/1.1\r\n$ttl: 21600\r\n\r\n", 0)) == "200"
+}
+
+test "other methods, versions and targets are refused" {
+    let m = service(.V1, false)?
+    for method in ["PATCH", "DELETE"] {
+        let response = m.ask("$method / HTTP/1.1\r\n\r\n", 0)
+        assert status(response) == "405" && response.contains("\r\nAllow: GET, PUT\r\n") && body(response) == "Not allowed HTTP method."
+    }
+    assert body(m.ask("GET http:// HTTP/1.0\r\n\r\n", 0)) == "Invalid URI."
+    let cases = [
+        ("POST / HTTP/1.1", "501", "Unsupported HTTP method."),
+        ("GET / HTTP/2.0", "501", "Unsupported HTTP version."),
+        ("GET / HTTP", "400", "Invalid request."),
+        ("GET  HTTP/1.1 ", "400", "Empty URI not allowed."),
+        ("NOSPACESATALLHERE", "501", "Unsupported HTTP method."),
+    ]
+    for case in cases {
+        let .Some(answer) = m.answer("${case.0}\r\n\r\n", 0) else { assert false; return }
+        assert answer.fatal
+        let response = answer.response.to_str()?
+        assert status(response) == case.1 && body(response) == case.2
+    }
+}
+
+test "headers that could smuggle a body are refused" {
+    let m = service(.V1, false)?
+    for headers in ["Content-Length: 5", "Content-Length: 0\r\nContent-Length: 0", "Transfer-Encoding: identity", "A: b\nContent-Length: 5", "A: b\rc", "no colon", ": x", "A : b", "Content-Length: +0"] {
+        let .Some(answer) = m.answer("GET / HTTP/1.1\r\n$headers\r\n\r\nGET / HTTP/1.1\r\n\r\n", 0) else { assert false; return }
+        assert answer.fatal
+        assert body(answer.response.to_str()?) == "Invalid request."
+    }
+    assert m.read("/name/first", "Content-Length: 0\r\nHost: x:80\r\n") == "John"
+    assert m.answer(b"GET /\xff HTTP/1.1\r\n\r\n", 0) is .Some(Answer { fatal: true, .. })
+}
+
+/// What Firecracker v1.19 does with the same headers.
+test "encodings that rule out a plain response are refused" {
+    let m = service(.V1, false)?
+    for fine in ["gzip", "gzip;q=0", "*;q=0, identity", "identity; q=0", "IDENTITY;Q=0"] {
+        assert m.read("/name/first", "Accept-Encoding: $fine\r\n") == "John"
+    }
+    for (value, blamed) in [("identity;q=0", "identity;q=0"), ("gzip, identity;q=0", " identity;q=0"), ("*;q=0,gzip", "*;q=0")] {
+        let response = m.ask("GET / HTTP/1.1\r\nAccept-Encoding: $value\r\n\r\n", 0)
+        assert status(response) == "400" && body(response) == "Invalid value. Key:Accept-Encoding; Value:$blamed"
+    }
+    assert m.read("/", "Accept-Encoding:\r\n") == "Invalid request."
+    assert m.read("/", "Accept-Encoding: identity;q=0\r\nnocolon\r\n") == "Invalid request."
+}
+
+test "a request is answered only once it's whole" {
+    let m = service(.V1, false)?
+    let request = "GET /name/first HTTP/1.1\r\nHost: x\r\n\r\n"
+    for n in 0..request.len() { assert m.answer(request[0..n], 0) is .None }
+    let .Some(answer) = m.answer("${request}GET", 0) else { assert false; return }
+    assert answer.used == request.len() && !answer.fatal
+}
+
+test "random bytes never trap the parser" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let m = service(.V2, false)?
+    let words = ["GET ", "PUT ", "/", "http://", " HTTP/1.1", "\r\n", "\r", "\n", ":", " ", "X-metadata-token", "Content-Length: 0", "~", "0", "name", "x"]
+    for _ in 0..3000 {
+        let input = std.bytes.Bytes.new()
+        for _ in 0..r.below(24) {
+            if r.below(8) == 0 { input.push_byte(r.below(256).to_u8()) } else { input.push_str(words[r.below(words.len())]) }
+        }
+        if m.answer(input, r.next() >> 8) is .Some(a) { assert a.used <= input.len() && a.response.len() > 0 }
+    }
+}

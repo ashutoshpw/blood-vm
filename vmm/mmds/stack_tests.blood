@@ -1,0 +1,565 @@
+/// Drives the service with raw frames, as a guest's network interface would.
+namespace vmm.mmds
+
+const GUEST_MAC: [u8; 6] = [0xaa, 0xfc, 0, 0, 0, 1]
+const GUEST_IP: u32 = 0xac10_0002
+const MS: u64 = 1_000_000
+const START: u64 = 1000 * MS
+const GET: str = "GET /big HTTP/1.1\r\n\r\n"
+
+/// A guest with one TCP client of the service.
+priv struct Guest {
+    stack: Stack = Stack.new(DEFAULT_ADDRESS)
+    mmds: Mmds
+    now: u64 = START
+    port: u16 = 40000
+    seq: u32 = 0xffff_fff0
+    /// The next byte expected from the service.
+    ack: u32 = 0
+    window: u16 = 64240
+    mss: u16 = 1460
+}
+
+/// A frame from the service, checked and taken apart.
+priv struct Heard { port: u16, flags: u8, seq: u32, ack: u32, window: u16, mss: u16, data: Vec<u8> }
+
+/// A guest whose service holds a string of `size` bytes at `/big`.
+priv fn guest(size: u64) -> Guest fails { std.json.Bad, Error } {
+    let mmds = Mmds.new([7; 32], 1 << 20)
+    mmds.put(std.json.Value.parse("{\"big\":\"${"x".repeat(size)}\"}")?)?
+    Guest { mmds }
+}
+
+/// Wraps `body` in the headers of a frame to the service.
+priv fn wrap(protocol: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(MAC)
+    out.push_bytes(GUEST_MAC)
+    out.push_u16_be(ETHERTYPE_IPV4)
+    out.push_u16_be(0x4500)
+    out.push_u16_be((20 + body.len()).to_u16())
+    out.push_u32_be(0x4000)
+    out.push_byte(64)
+    out.push_byte(protocol)
+    out.push_u16_be(0)
+    out.push_u32_be(GUEST_IP)
+    out.push_u32_be(DEFAULT_ADDRESS)
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+priv fn Guest.frame(g: Guest, flags: u8, data: [u8]) -> Vec<u8> {
+    let options = flags & SYN != 0
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(g.port)
+    out.push_u16_be(80)
+    out.push_u32_be(g.seq)
+    out.push_u32_be(if flags & ACK != 0 { g.ack } else { 0 })
+    out.push_byte(if options { 0x70 } else { 0x50 })
+    out.push_byte(flags)
+    out.push_u16_be(g.window)
+    out.push_u32_be(0)
+    if options {
+        // An option we don't know, padding, then the MSS.
+        out.push_bytes([1, 3, 3, 7])
+        out.push_u16_be(0x0204)
+        out.push_u16_be(g.mss)
+    }
+    out.push_bytes(data)
+    wrap(6, out.view_of())
+}
+
+/// Sends a segment and moves on in the sequence space, as if it arrives.
+priv fn Guest.send(mut g: Guest, flags: u8, data: [u8]) {
+    let frame = g.frame(flags, data)
+    assert g.stack.receive(frame, g.now, mut g.mmds)
+    let taken = data.len().to_u32() + (if flags & (SYN | FIN) != 0 { 1 } else { 0 })
+    g.seq = g.seq.wrapping_add(taken)
+}
+
+/// Takes the next segment the service has now, if any.
+priv fn Guest.poll(mut g: Guest) -> Option<Heard> {
+    let promised = (g.stack.due() ?? u64.MAX) <= g.now
+    let next = g.stack.next_frame(g.now)
+    assert next.is_some() == promised
+    let frame = next?
+    assert std.bytes.eq(frame[0..6], GUEST_MAC) && std.bytes.eq(frame[6..12], MAC)
+    let packet = frame[14..]
+    assert checksum(packet[..20], 0) == 0
+    let .Some(payload) = ip_payload(packet) else { assert false; return .None }
+    assert packet.len() == 20 + payload.len()
+    assert checksum(packet[12..], 6 + payload.len()) == 0
+    let .Some(segment) = Segment.parse(payload) else { assert false; return .None }
+    assert segment.source == PORT
+    let Segment { flags, seq, ack, window, mss, .. } = segment
+    .Some(Heard { port: segment.target, flags, seq, ack, window, mss, data: segment.payload.to_vec() })
+}
+
+/// Takes a segment that must be there.
+priv fn Guest.hear(mut g: Guest) -> Heard {
+    match g.poll() {
+        .Some(heard) => heard
+        .None => { assert false; Heard { port: 0, flags: 0, seq: 0, ack: 0, window: 0, mss: 0, data: [] } }
+    }
+}
+
+/// Completes the handshake.
+priv fn Guest.connect(mut g: Guest) {
+    g.send(SYN, [])
+    let reply = g.hear()
+    assert reply.flags == SYN | ACK && reply.ack == g.seq && reply.mss == g.mss && reply.window == 2500
+    g.ack = reply.seq.wrapping_add(1)
+    g.send(ACK, [])
+    assert g.poll() is .None && g.stack.due() is .None
+}
+
+/// Takes in `heard` if it's next in line and acknowledges what has arrived.
+/// Returns the new bytes.
+priv fn Guest.accept(mut g: Guest, heard: Heard) -> Vec<u8> {
+    let fresh = heard.seq == g.ack
+    if fresh {
+        let fin: u32 = if heard.flags & FIN != 0 { 1 } else { 0 }
+        g.ack = g.ack.wrapping_add(heard.data.len().to_u32()).wrapping_add(fin)
+    }
+    g.send(ACK, [])
+    if fresh { heard.data.clone() } else { [] }
+}
+
+/// Reads until the service has nothing to say, and returns all it said.
+priv fn Guest.drain(mut g: Guest) -> str {
+    let all = std.bytes.Bytes.new()
+    while g.poll() is .Some(heard) {
+        if heard.data.len() > 0 || heard.flags & FIN != 0 { all.push_bytes(g.accept(heard)) }
+    }
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+test "an ARP request for the service is answered, any other left alone" {
+    let g = guest(1)?
+    let ask = std.bytes.Bytes.new()
+    ask.push_bytes([0xffu8; 6])
+    ask.push_bytes(GUEST_MAC)
+    ask.push_u16_be(ETHERTYPE_ARP)
+    ask.push_bytes(ARP_REQUEST)
+    ask.push_bytes(GUEST_MAC)
+    ask.push_u32_be(GUEST_IP)
+    ask.push_bytes([0u8; 6])
+    ask.push_u32_be(DEFAULT_ADDRESS)
+    assert g.stack.wants(ask.view_of()[..PEEK_SIZE])
+    assert g.stack.receive(ask, 0, mut g.mmds)
+    assert g.stack.due() is .Some(0)
+    let .Some(reply) = g.stack.next_frame(0) else { assert false; return }
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes(GUEST_MAC)
+    expected.push_bytes(MAC)
+    expected.push_u16_be(ETHERTYPE_ARP)
+    expected.push_bytes(ARP_REPLY)
+    expected.push_bytes(MAC)
+    expected.push_u32_be(DEFAULT_ADDRESS)
+    expected.push_bytes(GUEST_MAC)
+    expected.push_u32_be(GUEST_IP)
+    assert std.bytes.eq(reply, expected)
+    assert g.stack.next_frame(0) is .None && g.stack.due() is .None
+
+    // A reply for the service's address is consumed but not answered.
+    ask.put_u16_be(20, 2)
+    assert g.stack.receive(ask, 0, mut g.mmds)
+    assert g.stack.next_frame(0) is .None
+    ask.put_u16_be(20, 1)
+    ask.put_u32_be(38, DEFAULT_ADDRESS + 1)
+    assert !g.stack.receive(ask, 0, mut g.mmds)
+    assert !g.stack.receive(ask.view_of()[..41], 0, mut g.mmds)
+}
+
+test "a request is answered over a connection that both sides then close" {
+    let g = guest(10)?
+    g.connect()
+    g.send(ACK, GET)
+    let reply = g.hear()
+    assert reply.flags == ACK && reply.ack == g.seq && reply.window == 2500
+    assert reply.data.to_str()?.ends_with("\r\n\r\nxxxxxxxxxx")
+    let _ = g.accept(reply)
+    assert g.stack.due() is .None
+    g.send(FIN | ACK, [])
+    let bye = g.hear()
+    assert bye.flags == FIN | ACK && bye.ack == g.seq
+    assert g.stack.counts.connections_destroyed == 0
+    let _ = g.accept(bye)
+    assert g.stack.counts.connections_destroyed == 1
+    assert g.stack.connections.is_empty() && g.stack.due() is .None
+}
+
+test "several requests share a connection, even when sent at once or in pieces" {
+    let g = guest(10)?
+    g.connect()
+    g.send(ACK, "$GET$GET$GET")
+    assert g.drain().split("xxxxxxxxxx").len() == 4
+    for byte in std.bytes.of_str(GET) {
+        g.send(ACK, [byte])
+        if byte != '\n' { assert g.hear().data.is_empty() }
+    }
+    assert g.drain().ends_with("xxxxxxxxxx")
+}
+
+test "requests that arrive with the FIN are still answered" {
+    let g = guest(10)?
+    g.connect()
+    g.send(FIN | ACK, "$GET$GET")
+    assert g.drain().split("xxxxxxxxxx").len() == 3
+    assert g.stack.connections.is_empty()
+}
+
+test "a long response is cut to the MSS and the client's window" {
+    let g = guest(5000)?
+    g.mss = 1000
+    g.window = 2500
+    g.connect()
+    g.send(ACK, GET)
+    let sizes = [g.hear().data.len(), g.hear().data.len(), g.hear().data.len()]
+    assert sizes == [1000, 1000, 500]
+    // The window is full: only the retry timer is left.
+    assert g.poll() is .None
+    assert g.stack.due() is .Some(at) && at == START + RETRY_NS
+    g.ack = g.ack.wrapping_add(2500)
+    g.window = 0
+    g.send(ACK, [])
+    assert g.stack.due() is .None
+    g.window = 3000
+    g.send(ACK, [])
+    let rest = g.drain()
+    assert rest.len() > 2500 && rest.ends_with("xxx")
+}
+
+test "silence brings the oldest segment again until the client is given up" {
+    let g = guest(3000)?
+    g.connect()
+    g.send(ACK, GET)
+    let first = g.hear()
+    while g.poll() is .Some(_) {}
+    for _ in 1..RETRIES {
+        g.now += RETRY_NS - 1
+        assert g.poll() is .None
+        g.now += 1
+        let again = g.hear()
+        assert again.seq == first.seq && again.data == first.data
+        assert g.poll() is .None
+    }
+    g.now += RETRY_NS
+    assert g.hear().flags == RST
+    assert g.stack.connections.is_empty() && g.poll() is .None
+}
+
+test "progress restarts the count of retries" {
+    let g = guest(3000)?
+    g.connect()
+    g.send(ACK, GET)
+    for _ in 0..40 {
+        while g.poll() is .Some(_) {}
+        g.now += RETRY_NS
+        let again = g.hear()
+        assert again.flags == ACK
+        // Acknowledge a byte at a time.
+        g.ack = again.seq.wrapping_add(1)
+        g.send(ACK, [])
+    }
+}
+
+test "a lost SYN-ACK is sent again, by timer or because the SYN is" {
+    let g = guest(1)?
+    g.send(SYN, [])
+    let first = g.hear()
+    assert g.poll() is .None
+    g.now += RETRY_NS
+    let second = g.hear()
+    assert second.flags == SYN | ACK && second.seq == first.seq
+    g.seq = g.seq.wrapping_sub(1)
+    g.send(SYN, [])
+    assert g.hear().seq == first.seq
+    g.ack = first.seq.wrapping_add(1)
+    // The handshake's last ACK may carry the request.
+    g.send(ACK, GET)
+    assert g.drain().ends_with("x")
+}
+
+test "a lost FIN is sent again" {
+    let g = guest(1)?
+    g.connect()
+    g.send(FIN | ACK, [])
+    let first = g.hear()
+    g.now += RETRY_NS
+    let again = g.hear()
+    assert again.flags == FIN | ACK && again.seq == first.seq
+    let _ = g.accept(again)
+    assert g.stack.connections.is_empty()
+}
+
+test "a repeated ACK brings the missing segment at once" {
+    let g = guest(4000)?
+    g.connect()
+    g.send(ACK, GET)
+    let first = g.hear()
+    while g.poll() is .Some(_) {}
+    g.send(ACK, [])
+    assert g.hear().seq == first.seq
+    assert g.poll() is .None
+    // A window update is no sign of loss.
+    g.window = 64241
+    g.send(ACK, [])
+    assert g.poll() is .None
+}
+
+test "data out of line is dropped and the client told where we are" {
+    let g = guest(1)?
+    g.connect()
+    let at = g.seq
+    g.seq = at.wrapping_add(5)
+    g.send(ACK, GET)
+    let reply = g.hear()
+    assert reply.data.is_empty() && reply.ack == at
+    g.seq = at
+    g.send(ACK, GET)
+    assert g.drain().ends_with("x")
+    // An old repeat, and a probe one byte back, get an ACK and nothing else.
+    let done = g.seq
+    g.seq = at
+    g.send(ACK, GET)
+    assert g.hear().ack == done
+    g.seq = done.wrapping_sub(1)
+    g.send(ACK, [])
+    assert g.hear().ack == done
+    assert g.poll() is .None
+}
+
+test "what isn't HTTP is answered once, then hung up on" {
+    let g = guest(1)?
+    g.connect()
+    g.send(ACK, "POST / HTTP/1.1\r\n\r\n$GET")
+    let error = g.hear()
+    assert error.data.to_str()?.starts_with("HTTP/1.1 501 ")
+    g.send(ACK, GET)
+    let _ = g.accept(error)
+    let bye = g.hear()
+    assert bye.flags == FIN | ACK && bye.data.is_empty()
+    g.ack = g.ack.wrapping_add(1)
+    g.send(ACK, GET)
+    assert g.hear().flags == RST
+    assert g.stack.connections.is_empty()
+}
+
+test "a request that fills the buffer resets the connection" {
+    let g = guest(1)?
+    g.connect()
+    let padding = "a".repeat(1000)
+    g.send(ACK, "GET /$padding")
+    assert g.hear().window == 2500 - 1005
+    g.send(ACK, padding)
+    assert g.hear().window == 495
+    g.send(ACK, padding[0..495])
+    assert g.hear().flags == RST
+    assert g.stack.connections.is_empty()
+}
+
+test "a reset must be in the window" {
+    let g = guest(1)?
+    g.connect()
+    let at = g.seq
+    for far in [at.wrapping_sub(1), at.wrapping_add(2500), at.wrapping_add(0x8000_0000)] {
+        g.seq = far
+        g.send(RST, [])
+        assert g.stack.connections.len() == 1
+    }
+    g.seq = at.wrapping_add(2499)
+    g.send(RST, [])
+    assert g.stack.connections.is_empty() && g.poll() is .None
+}
+
+test "a SYN or a wrong ACK at the wrong time resets the connection" {
+    let g = guest(1)?
+    g.connect()
+    g.send(SYN, [])
+    assert g.hear().flags == RST | ACK
+
+    g.send(SYN, [])
+    g.send(ACK, [])
+    assert g.hear().flags == RST
+
+    g.send(SYN, [])
+    g.ack = g.hear().seq.wrapping_add(2)
+    g.send(ACK, [])
+    let reply = g.hear()
+    assert reply.flags == RST && reply.seq == g.ack
+    assert g.stack.connections.is_empty()
+}
+
+test "a segment for no connection is reset, unless it's a reset" {
+    let g = guest(1)?
+    g.ack = 77
+    g.send(ACK, GET)
+    let reply = g.hear()
+    assert reply.flags == RST && reply.seq == 77 && reply.port == 40000
+    g.send(FIN, "abc")
+    let other = g.hear()
+    assert other.flags == RST | ACK && other.seq == 0 && other.ack == g.seq
+    g.send(RST, [])
+    g.send(RST | ACK, [])
+    assert g.poll() is .None
+    for _ in 0..200 { g.send(ACK, []) }
+    let resets: u64 = 0
+    while g.poll() is .Some(_) { resets += 1 }
+    assert resets == MAX_RESETS
+}
+
+test "a SYN with a senseless MSS or with data is ignored" {
+    let g = guest(1)?
+    for mss in [0u16, 99, 65496] {
+        g.mss = mss
+        g.send(SYN, [])
+    }
+    g.mss = 1460
+    g.send(SYN, "x")
+    assert g.stack.connections.is_empty() && g.poll() is .None
+    // Without the option the MSS is 536.
+    let syn = g.frame(SYN, [])
+    syn[14 + 20 + 24] = 0
+    assert g.stack.receive(syn, g.now, mut g.mmds)
+    assert g.hear().mss == 536
+}
+
+test "clients beyond the limit wait until one has been idle long enough" {
+    let g = guest(1)?
+    for i in 0..MAX_CONNECTIONS + 5 {
+        g.port = 1000 + i.to_u16()
+        g.send(SYN, [])
+    }
+    assert g.stack.connections.len() == MAX_CONNECTIONS
+    while g.poll() is .Some(_) {}
+    g.now += IDLE_NS
+    g.port = 5000
+    g.send(SYN, [])
+    assert g.stack.connections.len() == MAX_CONNECTIONS && g.stack.connections.all({ c => c.port != 5000 })
+    g.now += 1
+    g.send(SYN, [])
+    assert g.hear().flags & RST != 0
+    assert g.stack.connections.len() == MAX_CONNECTIONS && g.stack.connections.any({ c => c.port == 5000 })
+}
+
+test "connections take turns" {
+    let g = guest(20000)?
+    let asks: Vec<Vec<u8>> = []
+    for port in [1u16, 2, 3] {
+        g.port = port
+        g.connect()
+        asks.push(g.frame(ACK, GET))
+    }
+    for ask in asks { assert g.stack.receive(ask, g.now, mut g.mmds) }
+    let ports = [g.hear().port, g.hear().port, g.hear().port, g.hear().port]
+    assert ports[0] != ports[1] && ports[1] != ports[2] && ports[0] != ports[2] && ports[3] == ports[0]
+}
+
+test "headers that lie about lengths are consumed and ignored" {
+    let g = guest(1)?
+    let good = g.frame(SYN, [])
+    // Offset and value: version, header length, total length, fragment, TCP header length, port.
+    for (at, value) in [(14u64, 0x55u8), (14, 0x44), (14, 0x4f), (17, 0xff), (17, 19), (16, 0xff), (20, 0x20), (21, 1), (46, 0x40), (46, 0xf0), (37, 81), (23, 17)] {
+        let bad = good.clone()
+        bad[at] = value
+        assert g.stack.receive(bad, 0, mut g.mmds)
+        assert g.poll() is .None && g.stack.connections.is_empty()
+    }
+    for n in 0..good.len() {
+        assert g.stack.receive(good[..n], 0, mut g.mmds) == (n >= 34)
+        assert g.stack.connections.is_empty()
+    }
+    // Bytes past the packet are padding.
+    good.push(0)
+    assert g.stack.receive(good, g.now, mut g.mmds)
+    assert g.hear().flags == SYN | ACK
+}
+
+/// Sends a request over a link that loses, repeats and delays frames, with a
+/// window that comes and goes, and expects the response byte for byte.
+test "a response survives a bad link" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..40 {
+        let size = r.below(9000)
+        let g = guest(size)?
+        g.now += r.next() >> 24
+        g.seq = r.next().to_u32()
+        g.mss = 100 + r.below(1400).to_u16()
+        g.connect()
+        let got = std.bytes.Bytes.new()
+        let asked = g.frame(ACK, GET)
+        let sent_at: u64 = 0
+        let at = g.seq
+        for _ in 0..100_000 {
+            if got.len() > size && got.view_of()[got.len() - size..].len() == size && std.bytes.find(got, 0, got.len(), b"\r\n\r\n") + 4 + size == got.len() { break }
+            // The client repeats its request until it's acknowledged.
+            if g.seq == at && g.now >= sent_at {
+                if r.below(3) != 0 { assert g.stack.receive(asked, g.now, mut g.mmds) }
+                sent_at = g.now + 200 * MS
+            }
+            if g.poll() is .Some(heard) && r.below(4) != 0 {
+                if heard.ack != at { g.seq = heard.ack }
+                g.window = if r.below(4) == 0 { 0 } else { r.below(65536).to_u16() }
+                if heard.data.len() > 0 {
+                    if heard.seq == g.ack {
+                        g.ack = g.ack.wrapping_add(heard.data.len().to_u32())
+                        got.push_bytes(heard.data)
+                    }
+                    for _ in 0..r.below(3) { g.send(ACK, []) }
+                }
+            }
+            if r.below(3) == 0 { g.window = 65535; g.send(ACK, []) }
+            g.now += r.below(100) * MS
+        }
+        assert got.to_str()?.ends_with("\r\n\r\n${"x".repeat(size)}")
+    }
+}
+
+/// Frames that are nearly right reach the deepest code.
+test "random frames never trap the service" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let g = guest(3000)?
+    for _ in 0..30_000 {
+        g.now += r.below(400) * MS
+        g.port = r.below(40).to_u16()
+        g.window = r.next().to_u16()
+        // Mostly stay near what a connection expects.
+        if g.stack.connections.find_index({ c => c.port == g.port }) is .Some(i) && r.below(8) != 0 {
+            let c: view Connection = g.stack.connections[i]
+            let near = [0u32, 0, 0, 1, u32.MAX, 500, 2500, 0x7fff_ffff]
+            g.seq = c.expected.wrapping_add(near[r.below(8)])
+            g.ack = (if r.below(2) == 0 { c.next } else { c.acked }).wrapping_add(near[r.below(8)])
+        } else {
+            g.seq = r.next().to_u32()
+            g.ack = r.next().to_u32()
+        }
+        let data = match r.below(4) { 0 => GET, 1 => "GET /", 2 => "junk\r\n".repeat(r.below(700)), _ => "" }
+        let flags = [ACK, ACK, ACK, SYN, SYN, FIN | ACK, RST, r.next().to_u8()][r.below(8)]
+        let frame = g.frame(flags, data)
+        if r.below(4) == 0 {
+            for _ in 0..r.below(4) { frame[r.below(frame.len())] = r.next().to_u8() }
+        }
+        let shown = if r.below(16) == 0 { r.below(frame.len()) } else { frame.len() }
+        assert g.stack.receive(frame[..shown], g.now, mut g.mmds) == g.stack.wants(frame[..shown])
+        assert g.stack.connections.len() <= MAX_CONNECTIONS && g.stack.resets.len() <= MAX_RESETS
+        for _ in 0..r.below(4) {
+            let ready = (g.stack.due() ?? u64.MAX) <= g.now
+            let next = g.stack.next_frame(g.now)
+            assert next.is_some() == ready
+            if move next is .Some(out) { assert out.len() >= 42 && out.len() <= 65549 }
+        }
+    }
+    assert g.stack.counts.connections_created > 100
+}
+
+test "random bytes never trap the service" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let g = guest(1)?
+    for _ in 0..20_000 {
+        let frame = Vec.from_fn(r.below(120)) { _ => r.next().to_u8() }
+        let _ = g.stack.receive(frame, r.next() >> 8, mut g.mmds)
+        let _ = g.stack.receive(wrap(6, frame), r.next() >> 8, mut g.mmds)
+        let _ = g.stack.next_frame(r.next() >> 8)
+    }
+}

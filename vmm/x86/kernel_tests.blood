@@ -1,0 +1,123 @@
+namespace vmm.x86
+
+priv fn examined(file: [u8]) -> Result<Kernel, KernelError> {
+    try Kernel.examine(file.len()) { at, len => file[at..at + len].to_vec() }
+}
+
+priv fn refusal(file: [u8]) -> Option<KernelError> {
+    match move examined(file) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+/// One loadable segment of 16 bytes for 2 MiB, 4096 in memory, and a note.
+priv fn sample_elf() -> std.bytes.Bytes {
+    let f = std.bytes.Bytes.zeroed(0x200)
+    f.copy_from_slice(0, b"\x7fELF\x02\x01\x01", 0, 7)
+    f.put_u16_le(18, 62)
+    f.put_u64_le(24, 0x20_0000)
+    f.put_u64_le(32, 64)
+    f.put_u16_le(54, 56)
+    f.put_u16_le(56, 2)
+    f.put_u32_le(64, PT_LOAD)
+    f.put_u64_le(64 + 8, 0x100)
+    f.put_u64_le(64 + 24, 0x20_0000)
+    f.put_u64_le(64 + 32, 16)
+    f.put_u64_le(64 + 40, 4096)
+    f.put_u32_le(120, PT_NOTE)
+    f.put_u64_le(120 + 8, 0x180)
+    // First another vendor's note with an odd length, then the entry point.
+    f.put_u64_le(120 + 32, 20 + 20)
+    f.copy_from_slice(0x180, b"\x04\0\0\0\x03\0\0\0\x12\0\0\0GNU\0\x01\x02\x03\0", 0, 20)
+    f.copy_from_slice(0x194, b"\x04\0\0\0\x04\0\0\0\x12\0\0\0Xen\0\x34\x12\x20\0", 0, 20)
+    f
+}
+
+priv fn sample_bzimage() -> std.bytes.Bytes {
+    let f = std.bytes.Bytes.zeroed(0x1000)
+    f.set(SETUP, 3)
+    f.set(SETUP_JUMP, 0x6a)
+    f.copy_from_slice(SETUP_MAGIC, b"HdrS", 0, 4)
+    f.put_u16_le(SETUP_VERSION, 0x20f)
+    f.set(SETUP_LOADFLAGS, LOADED_HIGH)
+    f.put_u32_le(SETUP_CODE32, 0x10_0000)
+    f.put_u16_le(SETUP_XLOADFLAGS, XLF_KERNEL_64)
+    f.put_u64_le(SETUP_PREFERRED, 0x100_0000)
+    f.put_u32_le(SETUP_INIT_SIZE, 0x20_0000)
+    f
+}
+
+test "an ELF kernel with a PVH note" {
+    let k = examined(sample_elf().view_of())?
+    assert k.protocol is .Pvh && k.entry == 0x20_1234
+    assert k.pieces == [Piece { at: 0x20_0000, from: 0x100, len: 16 }]
+    assert k.end == 0x20_1000
+}
+
+test "an ELF kernel without a PVH note uses its own entry point" {
+    let f = sample_elf()
+    f.set(0x194 + 12, 'x')
+    let k = examined(f.view_of())?
+    assert k.protocol is .Linux64 && k.entry == 0x20_0000
+}
+
+test "a bzImage" {
+    let k = examined(sample_bzimage().view_of())?
+    assert k.protocol is .Linux64 && k.entry == 0x10_0200
+    assert k.pieces == [Piece { at: 0x10_0000, from: 2048, len: 2048 }]
+    assert k.end == 0x120_0000
+    // Up to where the jump at 0x200 lands.
+    assert k.setup.len() == 0x26c - SETUP
+}
+
+test "files that aren't x86-64 kernels" {
+    assert refusal([]) is .Some(.NotAKernel)
+    assert refusal(std.bytes.Bytes.zeroed(4096).view_of()) is .Some(.NotAKernel)
+    let f = sample_elf()
+    f.put_u16_le(18, 183)
+    assert refusal(f.view_of()) is .Some(.NotAKernel)
+    let old = sample_bzimage()
+    old.put_u16_le(SETUP_XLOADFLAGS, 0)
+    assert refusal(old.view_of()) is .Some(.No64BitEntry)
+}
+
+test "segments below 1 MiB or outside the file are refused" {
+    let f = sample_elf()
+    f.put_u64_le(64 + 24, 0x9000)
+    assert refusal(f.view_of()) is .Some(.TooLow)
+    let far = sample_elf()
+    far.put_u64_le(64 + 8, u64.MAX)
+    assert refusal(far.view_of()) is .Some(.Truncated)
+    let wraps = sample_elf()
+    wraps.put_u64_le(64 + 24, u64.MAX)
+    assert refusal(wraps.view_of()) is .Some(.Malformed)
+    let shrinks = sample_elf()
+    shrinks.put_u64_le(64 + 40, 8)
+    assert refusal(shrinks.view_of()) is .Some(.Malformed)
+}
+
+/// Every 32-bit word in turn becomes 0 and all ones: `examine` must answer,
+/// never trap, and never name bytes the file doesn't have.
+priv fn torture(file: [u8]) -> bool {
+    for at in 0..file.len() / 4 {
+        for value in [0u32, u32.MAX, 0x8000_0000] {
+            let f = std.bytes.Bytes.zeroed(file.len())
+            f.copy_from_slice(0, file, 0, file.len())
+            f.put_u32_le(at * 4, value)
+            if examined(f.view_of()) is .Ok(k) {
+                for p in k.pieces {
+                    if !fits(file.len(), p) || p.at < HIGH_MEMORY || p.at + p.len > k.end { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+test "broken files are refused, whatever is wrong" {
+    assert torture(sample_elf().view_of())
+    assert torture(sample_bzimage().view_of())
+    let whole = sample_elf()
+    for n in 0..whole.len() { let _ = examined(whole.view_of()[0..n]) }
+}

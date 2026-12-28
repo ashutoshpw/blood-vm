@@ -1,0 +1,239 @@
+namespace vmm.balloon
+
+const V1: u64 = vmm.virtio.F_VERSION_1
+const LINE: u32 = 9
+
+priv fn options() -> Config { Config { amount_mib: 1, deflate_on_oom: true, stats_polling_interval_s: 1, free_page_hinting: true, free_page_reporting: true } }
+
+/// Queue numbers with every option on.
+const INFLATE: u64 = 0
+const DEFLATE: u64 = 1
+const STATS: u64 = 2
+const HINT: u64 = 3
+const REPORT: u64 = 4
+
+priv fn put_words(at: u64, words: [u32]) needs { vmm.Ram } fails { vmm.BadAddress } {
+    for i in 0..words.len() { vmm.Ram.store32(at + i * 4, words[i])? }
+}
+
+test "options decide features, queues and configuration space" {
+    let (d, _) = Balloon.new(options(), 128, LINE)?
+    assert d.features == V1 | 0b101110
+    assert d.queues.len() == 5
+    assert d.load(0x100, 4) == 256
+    let (plain, _) = Balloon.new(Config { amount_mib: 0, deflate_on_oom: false }, 128, LINE)?
+    assert plain.features == V1
+    assert plain.queues.len() == 2
+    assert (try Balloon.new(Config { amount_mib: 129, deflate_on_oom: false }, 128, LINE)) is .Err(.TooLarge { .. })
+}
+
+test "inflating joins neighbouring pages and ignores repeats" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.testing.Notes.Host() } {
+        let (d, b) = Balloon.new(options(), 128, LINE)?
+        let _ = vmm.testing.start(mut d, d.features)
+        put_words(vmm.testing.DATA, [7, 5, 6, 6, 0xffff_ffff, 20])?
+        vmm.testing.submit(INFLATE, 0, [.{ at: vmm.testing.DATA, len: 24 }])?
+        b.handle(mut d, .Notify { queue: INFLATE })
+        assert vmm.testing.Notes.asked() == [.Discard { at: 0x5000, len: 0x3000 }, .Discard { at: 0x1_4000, len: 0x1000 }, .Discard { at: 0xfff_ffff_f000, len: 0x1000 }]
+        assert vmm.testing.answered(INFLATE)? == 1
+        assert vmm.testing.Interrupts.count(LINE) == 1
+    }
+}
+
+test "hostile inflate requests are answered and discard nothing" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.testing.Notes.Host() } {
+        let (d, b) = Balloon.new(options(), 128, LINE)?
+        let _ = vmm.testing.start(mut d, d.features)
+        // Too long, unreadable, shorter than a page number, and nothing at all.
+        vmm.testing.submit(INFLATE, 0, [.{ at: vmm.testing.DATA, len: 1028 }])?
+        vmm.testing.submit(INFLATE, 1, [.{ at: 0xffff_ffff_ffff_fff0, len: 1024 }])?
+        vmm.testing.submit(INFLATE, 2, [.{ at: vmm.testing.DATA, len: 3 }])?
+        vmm.testing.submit(INFLATE, 3, [.{ at: vmm.testing.DATA, len: 0 }])?
+        b.handle(mut d, .Notify { queue: INFLATE })
+        assert vmm.testing.answered(INFLATE)? == 4
+        assert vmm.testing.Notes.asked().is_empty()
+        // Queues that don't exist do nothing.
+        b.handle(mut d, .Notify { queue: 5 })
+        b.handle(mut d, .Notify { queue: 0xffff_ffff_ffff_ffff })
+        assert d.is_active()
+    }
+}
+
+test "deflating gives every buffer back" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.testing.Notes.Host() } {
+        let (d, b) = Balloon.new(options(), 128, LINE)?
+        let _ = vmm.testing.start(mut d, d.features)
+        vmm.testing.submit(DEFLATE, 0, [.{ at: vmm.testing.DATA, len: 4 }])?
+        b.handle(mut d, .Notify { queue: DEFLATE })
+        assert vmm.testing.answered(DEFLATE)? == 1
+        assert vmm.testing.Notes.asked().is_empty()
+    }
+}
+
+/// Writes statistics records of a tag and a value.
+priv fn put_stats(at: u64, records: [(u16, u64)]) needs { vmm.Ram } fails { vmm.BadAddress } {
+    let out = std.bytes.Bytes.zeroed(records.len() * 10)
+    for i in 0..records.len() {
+        out.put_u16_le(i * 10, records[i].0)
+        out.put_u64_le(i * 10 + 2, records[i].1)
+    }
+    vmm.Ram.write(at, out.view_of())?
+}
+
+test "the device keeps the statistics buffer until it wants an update" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.testing.Notes.Host() } {
+        let (d, b) = Balloon.new(options(), 128, LINE)?
+        // Nothing to ask before the driver is there.
+        b.refresh(mut d)
+        let _ = vmm.testing.start(mut d, d.features)
+        put_stats(vmm.testing.DATA, [(4, 1000), (5, 2000), (999, 1), (15, 3)])?
+        // The trailing half record is ignored.
+        vmm.testing.submit(STATS, 0, [.{ at: vmm.testing.DATA, len: 45 }])?
+        b.handle(mut d, .Notify { queue: STATS })
+        assert vmm.testing.answered(STATS)? == 0
+        let s = b.statistics()?
+        assert s.free_memory is .Some(1000)
+        assert s.total_memory is .Some(2000)
+        assert s.direct_reclaim is .Some(3)
+        assert s.swap_in is .None
+        assert s.target_pages == 256
+        b.refresh(mut d)
+        assert vmm.testing.answered(STATS)? == 1
+        b.refresh(mut d)
+        assert vmm.testing.answered(STATS)? == 1
+        // Two buffers at once: the older goes back unasked.
+        vmm.testing.submit(STATS, 1, [.{ at: vmm.testing.DATA, len: 10 }])?
+        vmm.testing.submit(STATS, 2, [.{ at: vmm.testing.DATA, len: 0xffff_ffff }])?
+        b.handle(mut d, .Notify { queue: STATS })
+        assert vmm.testing.answered(STATS)? == 2
+        assert vmm.testing.answer(STATS, 1)?.0 == 1
+        // A reset forgets the buffer, which is no longer the device's.
+        let event = d.store(0x70, 4, 0)
+        b.handle(mut d, event)
+        let _ = vmm.testing.start(mut d, d.features)
+        assert b.statistics()?.free_memory is .None
+    }
+}
+
+test "statistics can't be turned on or off later" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count() } {
+        let (d, b) = Balloon.new(options(), 128, LINE)?
+        assert (try b.set_interval(mut d, 0)) is .Err(.StatsStateChange)
+        b.set_interval(mut d, 7)?
+        assert b.config().stats_polling_interval_s == 7
+        let (d2, off) = Balloon.new(Config { amount_mib: 0, deflate_on_oom: false }, 128, LINE)?
+        assert (try off.set_interval(mut d2, 1)) is .Err(.StatsStateChange)
+        off.set_interval(mut d2, 0)?
+        assert (try off.statistics()) is .Err(.StatsDisabled)
+    }
+}
+
+test "resizing needs a driver and enough memory" {
+    provide { vmm.testing.Irq.Count() } {
+        let (d, b) = Balloon.new(options(), 128, LINE)?
+        assert (try b.resize(mut d, 2, 128)) is .Err(.NotActive)
+        let _ = vmm.testing.start(mut d, d.features)
+        assert (try b.resize(mut d, 129, 128)) is .Err(.TooLarge { .. })
+        b.resize(mut d, 64, 128)?
+        assert d.load(0x100, 4) == 64 * 256
+        assert d.load(0x60, 4) == 2
+        assert b.config().amount_mib == 64
+    }
+}
+
+test "the driver can only write how much it holds" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.testing.Notes.Host() } {
+        let (d, b) = Balloon.new(options(), 128, LINE)?
+        b.handle(mut d, .Config { at: 4, size: 4, value: 512 })
+        b.handle(mut d, .Config { at: 0, size: 4, value: 1 })
+        b.handle(mut d, .Config { at: 8, size: 4, value: 1 })
+        b.handle(mut d, .Config { at: 0xffff_ffff_ffff_fffe, size: 8, value: 1 })
+        assert b.statistics()?.actual_mib == 2
+        assert d.load(0x100, 4) == 256
+        assert d.load(0x104, 4) == 512
+        assert d.load(0x108, 4) == 0
+    }
+}
+
+test "hinting discards only what the current run reports" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.testing.Notes.Host() } {
+        let (d, b) = Balloon.new(options(), 128, LINE)?
+        assert (try b.start_hinting(mut d, true)) is .Err(.NotActive)
+        let _ = vmm.testing.start(mut d, d.features)
+        // A range before any run is not acted on.
+        vmm.testing.submit(HINT, 0, [.{ at: 0x9000_0000, len: 0x1000, write: true }])?
+        b.handle(mut d, .Notify { queue: HINT })
+        b.start_hinting(mut d, true)?
+        assert b.hinting_status()? == HintingStatus { host_cmd: 2, guest_cmd: .None }
+        assert d.load(0x108, 4) == 2
+        // Still nothing: the guest hasn't named the run.
+        vmm.testing.submit(HINT, 0, [.{ at: 0x9000_0000, len: 0x1000, write: true }])?
+        b.handle(mut d, .Notify { queue: HINT })
+        assert vmm.testing.Notes.asked().is_empty()
+        put_words(vmm.testing.DATA, [2, 0])?
+        vmm.testing.submit(HINT, 0, [.{ at: vmm.testing.DATA, len: 4 }])?
+        vmm.testing.submit(HINT, 1, [.{ at: 0x9000_0000, len: 0x40_0000, write: true }])?
+        b.handle(mut d, .Notify { queue: HINT })
+        assert vmm.testing.Notes.asked() == [.Discard { at: 0x9000_0000, len: 0x40_0000 }]
+        assert b.hinting_status()? == HintingStatus { host_cmd: 2, guest_cmd: .Some(2) }
+        // The guest is done, and gets its pages back at once.
+        vmm.testing.submit(HINT, 0, [.{ at: vmm.testing.DATA + 4, len: 4 }])?
+        b.handle(mut d, .Notify { queue: HINT })
+        assert b.hinting_status()? == HintingStatus { host_cmd: 1, guest_cmd: .Some(0) }
+        b.start_hinting(mut d, false)?
+        assert b.hinting_status()?.host_cmd == 3
+        b.stop_hinting(mut d)?
+        assert b.hinting_status()?.host_cmd == 1
+    }
+}
+
+test "free pages the guest reports go back to the host" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.testing.Notes.Host() } {
+        let (d, b) = Balloon.new(options(), 128, LINE)?
+        let _ = vmm.testing.start(mut d, d.features)
+        vmm.testing.submit(REPORT, 0, [.{ at: 0x9000_0000, len: 0x20_0000, write: true }, .{ at: 0x9100_0000, len: 0x20_0000, write: true }])?
+        b.handle(mut d, .Notify { queue: REPORT })
+        assert vmm.testing.Notes.asked() == [.Discard { at: 0x9000_0000, len: 0x20_0000 }, .Discard { at: 0x9100_0000, len: 0x20_0000 }]
+        assert vmm.testing.answered(REPORT)? == 1
+    }
+}
+
+test "configuration and statistics use Firecracker's JSON" {
+    let c = std.json.decode<Config>(r#"{"amount_mib":4,"deflate_on_oom":false}"#)?
+    assert c == Config { amount_mib: 4, deflate_on_oom: false }
+    assert std.json.encode(c) == r#"{"amount_mib":4,"deflate_on_oom":false,"stats_polling_interval_s":0,"free_page_hinting":false,"free_page_reporting":false}"#
+    assert (try std.json.decode<Config>(r#"{"amount_mib":4}"#)) is .Err(_)
+    assert (try std.json.decode<Config>(r#"{"amount_mib":4,"deflate_on_oom":false,"x":1}"#)) is .Err(_)
+    assert std.json.encode(Stats { swap_out: .Some(3) }) == r#"{"target_pages":0,"actual_pages":0,"target_mib":0,"actual_mib":0,"swap_out":3}"#
+    assert std.json.encode(HintingStatus {}) == r#"{"host_cmd":0,"guest_cmd":null}"#
+}
+
+/// A driver that puts another request in the queue while each one is served.
+priv layer vmm.Reclaim.Refilling(): vmm.Reclaim needs { vmm.Ram } {
+    let left: std.sync.Mutex<u64> = refills()
+    fn discard(_at: u64, _len: u64) -> () fails { vmm.BadAddress } {
+        let more = left.with { mut n =>
+            if n == 0 { false } else { n -= 1; true }
+        }
+        if more { vmm.testing.submit(INFLATE, 0, [.{ at: vmm.testing.DATA, len: 4 }])? }
+    }
+}
+priv fn refills() -> std.sync.Mutex<u64> { std.sync.Mutex.new(1000) }
+
+test "a queue that never gets empty is left for later" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.Reclaim.Refilling() } {
+        let (d, b) = Balloon.new(options(), 128, LINE)?
+        let _ = vmm.testing.start(mut d, d.features)
+        vmm.testing.submit(INFLATE, 0, [.{ at: vmm.testing.DATA, len: 4 }])?
+        b.handle(mut d, .Notify { queue: INFLATE })
+        // Two rounds of eight, the size of the queue.
+        assert vmm.testing.answered(INFLATE)? == 16
+        assert d.unfinished() == [INFLATE]
+        // Until someone goes on with it, notifications change nothing.
+        assert d.store(vmm.virtio.NOTIFY, 4, INFLATE) == .Nothing
+        assert d.store(vmm.virtio.NOTIFY, 4, STATS) == .Notify { queue: STATS }
+        while d.is_unfinished() { b.handle(mut d, .Notify { queue: INFLATE }) }
+        assert vmm.testing.answered(INFLATE)? == 1001
+        assert d.store(vmm.virtio.NOTIFY, 4, INFLATE) == .Notify { queue: INFLATE }
+    }
+}

@@ -1,0 +1,281 @@
+namespace vmm.net
+
+const BASE: u64 = 0x8000_0000
+const SIZE: u64 = 0x10_0000
+const DATA: u64 = BASE + 0x1_0000
+const TAP: vmm.TapId = vmm.TapId { id: 3 }
+
+priv bundle Bench = { vmm.Ram, vmm.Tap, vmm.Clock }
+
+priv fn at(offset: u64, len: u32) -> vmm.virtio.Segment { vmm.virtio.Segment { at: DATA + offset, len } }
+priv fn driver() -> vmm.testing.Driver { vmm.testing.Driver { at: BASE } }
+priv fn nic() -> Net { Net.new(TAP, .None, .None) }
+
+/// `len` bytes that differ from their neighbours.
+priv fn frame(len: u64) -> Vec<u8> { [(i % 251).to_u8() for i in 0..len] }
+
+priv fn send(mut n: Net, mut q: vmm.virtio.Queue) -> Result<(), vmm.virtio.Broken> needs { Bench } { try n.transmit(mut q, { _ => false }) }
+priv fn poll(mut n: Net, mut q: vmm.virtio.Queue, accepted: u64) -> Result<(), vmm.virtio.Broken> needs { Bench } {
+    try n.receive(mut q, accepted, { => .None })
+}
+
+priv fn ops(size: u64, refill_time: u64) -> vmm.RateLimiter needs { vmm.Clock } {
+    vmm.RateLimiter.new(.Some(vmm.config.RateLimiter { ops: .Some(vmm.config.TokenBucket { size, refill_time }) }), vmm.Clock.now())
+}
+
+/// Queues `count` buffers of 32 KiB, enough for a frame of any length from three on.
+priv fn stock_up(mut d: vmm.testing.Driver, count: u64) needs { vmm.Ram } fails { vmm.BadAddress } {
+    for i in 0..count { d.offer([at(i * 0x8000, 0x8000)], 0)? }
+}
+
+test "the device offers what Firecracker offers" {
+    assert nic().features() == 0x5d83 | F_MRG_RXBUF
+    let n = Net.new(TAP, .Some([6, 1, 2, 3, 4, 5]), .Some(1400))
+    assert n.features() == 0x5d83 | F_MRG_RXBUF | F_MAC | F_MTU
+    assert n.config() == [6, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0x78, 5]
+    assert offloads(nic().features()) == OFFLOAD_CSUM | OFFLOAD_TSO4 | OFFLOAD_TSO6 | OFFLOAD_UFO
+    assert offloads(F_CSUM | F_HOST_TSO4) == 0
+}
+
+test "a sent frame reaches the wire whole, header first" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        let q = d.queue()
+        vmm.Ram.write(DATA, frame(100))?
+        d.offer([at(0, 12), at(12, 88)], 2)?
+        assert send(mut n, mut q) is .Ok(_)
+        assert vmm.testing.Wire.sent() == [frame(100)]
+        assert d.used_count()? == 1 && d.used(0)? == (0, 0)
+    }
+}
+
+test "malformed frames are returned unsent" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        let q = d.queue()
+        // Shorter than a header, longer than any frame, writable, and not in memory.
+        d.offer([at(0, 11)], 1)?
+        d.offer([at(0, 65563)], 1)?
+        d.offer([at(0, 60), at(60, 60)], 1)?
+        d.offer([vmm.virtio.Segment { at: 0x1000, len: 100 }], 1)?
+        assert send(mut n, mut q) is .Ok(_)
+        assert vmm.testing.Wire.sent().is_empty()
+        assert d.used_count()? == 4
+    }
+}
+
+test "a diverted frame doesn't reach the wire or count against the limit" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        n.tx_limiter = ops(1, 1000)
+        let q = d.queue()
+        for _ in 0..3 { d.offer([at(0, 60)], 1)? }
+        let seen: u64 = 0
+        n.transmit(mut q, { segments => { seen += vmm.virtio.total(segments); true } })?
+        assert seen == 180 && d.used_count()? == 3
+        assert vmm.testing.Wire.sent().is_empty()
+    }
+}
+
+test "a limited sender keeps its queue until tokens return" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        n.tx_limiter = ops(2, 100)
+        let q = d.queue()
+        for _ in 0..3 { d.offer([at(0, 60)], 1)? }
+        assert send(mut n, mut q) is .Ok(_)
+        assert d.used_count()? == 2 && n.tx_limiter.blocked_until != 0
+        vmm.testing.Time.advance(100_000_000)
+        assert send(mut n, mut q) is .Ok(_)
+        assert d.used_count()? == 3
+    }
+}
+
+test "a received frame fills one buffer and says so in its header" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        let q = d.queue()
+        stock_up(mut d, 4)?
+        vmm.testing.Wire.deliver(frame(100))
+        assert poll(mut n, mut q, F_MRG_RXBUF) is .Ok(_)
+        assert d.used_count()? == 1 && d.used(0)? == (0, 100)
+        assert vmm.Ram.load16(DATA + 10)? == 1
+        let got: [u8; 88] = [0; 88]
+        vmm.Ram.read(DATA + 12, mut got)?
+        assert std.bytes.eq(got, frame(100)[12..100])
+        assert n.wants_frames()
+    }
+}
+
+test "a long frame spans merged buffers, shown to the guest at once" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        let q = d.queue()
+        stock_up(mut d, 3)?
+        vmm.testing.Wire.deliver(frame(0x8001))
+        assert poll(mut n, mut q, F_MRG_RXBUF) is .Ok(_)
+        assert d.used_count()? == 2
+        assert d.used(0)? == (0, 0x8000) && d.used(1)? == (1, 1)
+        assert vmm.Ram.load16(DATA + 10)? == 2
+    }
+}
+
+test "every frame lands in its own buffer, however many came before" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        let q = d.queue()
+        stock_up(mut d, 3)?
+        for i in 0..40u64 {
+            let place = i % 8 * 0x8000
+            let sent: Vec<u8> = [(i + k).to_u8() for k in 0..100]
+            vmm.testing.Wire.deliver(sent)
+            assert poll(mut n, mut q, F_MRG_RXBUF) is .Ok(_)
+            assert d.used_count()?.to_u64() == i + 1
+            let got: [u8; 88] = [0; 88]
+            vmm.Ram.read(DATA + place + 12, mut got)?
+            assert std.bytes.eq(got, sent[12..100])
+            d.offer([at((i + 3) % 8 * 0x8000, 0x8000)], 0)?
+        }
+    }
+}
+
+test "without merging, a frame gets one buffer and never spills over" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        let q = d.queue()
+        d.offer([at(0, 1526)], 0)?
+        d.offer([at(0x1000, 1526)], 0)?
+        vmm.testing.Wire.deliver(frame(3000))
+        assert poll(mut n, mut q, 0) is .Ok(_)
+        assert d.used_count()? == 1 && d.used(0)? == (0, 1526)
+        assert vmm.Ram.load16(DATA + 10)? == 1
+    }
+}
+
+test "buffers too small for a frame, or not writable, go back empty" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        let q = d.queue()
+        d.offer([at(0, 1525)], 0)?
+        d.offer([at(0, 100), at(100, 1526)], 1)?
+        assert poll(mut n, mut q, 0) is .Ok(_)
+        assert d.used_count()? == 2 && d.used(0)? == (0, 0) && d.used(1)? == (1, 0)
+        assert !n.wants_frames()
+        // With offloads a frame may be 64 KiB long.
+        d.offer([at(0, 1526)], 0)?
+        assert poll(mut n, mut q, F_GUEST_TSO4) is .Ok(_)
+        assert d.used_count()? == 3
+    }
+}
+
+test "without room the device stops listening until buffers arrive" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        let q = d.queue()
+        stock_up(mut d, 2)?
+        vmm.testing.Wire.deliver(frame(100))
+        assert poll(mut n, mut q, F_MRG_RXBUF) is .Ok(_)
+        assert d.used_count()? == 0 && !n.wants_frames()
+        stock_up(mut d, 1)?
+        assert poll(mut n, mut q, F_MRG_RXBUF) is .Ok(_)
+        assert d.used_count()? == 1
+    }
+}
+
+test "a frame over the limit is held back, then delivered" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        n.rx_limiter = ops(1, 100)
+        let q = d.queue()
+        stock_up(mut d, 5)?
+        for len in [60u64, 61, 62] { vmm.testing.Wire.deliver(frame(len)) }
+        assert poll(mut n, mut q, F_MRG_RXBUF) is .Ok(_)
+        assert d.used_count()? == 1 && !n.wants_frames()
+        vmm.testing.Time.advance(100_000_000)
+        assert poll(mut n, mut q, F_MRG_RXBUF) is .Ok(_)
+        assert d.used_count()? == 2 && d.used(1)? == (1, 61)
+    }
+}
+
+test "an injected frame goes first, behind a blank header" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        let q = d.queue()
+        stock_up(mut d, 4)?
+        vmm.Ram.write(DATA, frame(12))?
+        vmm.testing.Wire.deliver(frame(100))
+        let waiting: Vec<Vec<u8>> = [frame(42)]
+        n.receive(mut q, F_MRG_RXBUF, { => (try waiting.pop()).ok() })?
+        assert d.used_count()? == 2
+        assert d.used(0)? == (0, 54) && d.used(1)? == (1, 100)
+        assert vmm.Ram.load64(DATA)? == 0
+    }
+}
+
+test "a driver that ignores the used ring can't make the device hoard buffers" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        let q = d.queue()
+        for _ in 0..8 { d.offer([at(0, 12)], 0)? }
+        assert poll(mut n, mut q, F_MRG_RXBUF) is .Ok(_)
+        d.offer([at(0, 12)], 0)?
+        assert poll(mut n, mut q, F_MRG_RXBUF) is .Err(.AvailIndex)
+    }
+}
+
+test "buffers outside memory break the queue, not the monitor" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        let q = d.queue()
+        d.offer([vmm.virtio.Segment { at: std.u64.MAX - 5, len: 0x2_0000 }], 0)?
+        vmm.testing.Wire.deliver(frame(100))
+        assert poll(mut n, mut q, F_MRG_RXBUF) is .Err(.Address { .. })
+    }
+}
+
+test "a reset forgets buffers and frames of the old queue" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        let q = d.queue()
+        stock_up(mut d, 5)?
+        vmm.testing.Wire.deliver(frame(60))
+        assert poll(mut n, mut q, F_MRG_RXBUF) is .Ok(_)
+        n.reset()
+        let (fresh, again) = (driver(), driver().queue())
+        vmm.Ram.write(BASE, std.bytes.Bytes.zeroed(0x400).into_vec())?
+        assert poll(mut n, mut again, F_MRG_RXBUF) is .Ok(_)
+        assert !n.wants_frames() && fresh.used_count()? == 0
+    }
+}
+
+test "a driver that never stops sending yields to other devices" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        let q = d.queue()
+        d.offer([at(0, 60)], 1)?
+        // Each frame the device looks at makes the driver queue another.
+        n.transmit(mut q, { _ => (try d.offer([at(0, 60)], 1)).is_ok() })?
+        assert n.moved == BURST && d.used_count()?.to_u64() == BURST
+    }
+}
+
+test "a frame the limiter holds back survives a snapshot" {
+    provide { vmm.Ram.Memory(BASE, SIZE), vmm.testing.Tap.Wire, vmm.testing.Clock.Manual } {
+        let (d, n) = (driver(), nic())
+        let q = d.queue()
+        n.rx_limiter = ops(1, 1000)
+        stock_up(mut d, 6)?
+        vmm.testing.Wire.deliver(frame(100))
+        vmm.testing.Wire.deliver(frame(200))
+        assert poll(mut n, mut q, F_MRG_RXBUF) is .Ok(_)
+        assert d.used_count()? == 1
+        let copy = nic()
+        copy.restore(std.json.decode<Saved>(std.json.encode(n.save(vmm.Clock.now())))?, vmm.Clock.now())
+        assert copy.room == n.room && copy.buffers.len() == n.buffers.len()
+        // The next frame must find the memory of those buffers.
+        assert copy.segments.len() - copy.spent == n.segments.len() - n.spent
+        vmm.testing.Time.advance(1_000_000_000)
+        assert poll(mut copy, mut q, F_MRG_RXBUF) is .Ok(_)
+        assert d.used_count()? == 2 && d.used(1)?.1 == 200
+    }
+}

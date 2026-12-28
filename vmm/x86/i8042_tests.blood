@@ -1,0 +1,70 @@
+namespace vmm.x86
+
+test "only the reset command to the command port resets" {
+    assert resets(0x64, 1, 0xfe)
+    assert !resets(0x60, 1, 0xfe) && !resets(0x64, 2, 0xfe) && !resets(0x64, 1, 0xff)
+}
+
+test "the control register can be read and written" {
+    provide { vmm.testing.Irq.Count() } {
+        let k = Keyboard.new()
+        assert k.read(4, 1) == ST_ENABLED
+        k.write(4, 1, CMD_READ_CONTROL)
+        assert k.read(4, 1) == ST_ENABLED | ST_DATA
+        assert k.read(0, 1) == CTRL_DEFAULT
+        k.write(4, 1, CMD_WRITE_CONTROL)
+        assert k.read(4, 1) == ST_ENABLED | ST_OPERAND
+        k.write(0, 1, 0x44)
+        k.write(4, 1, CMD_READ_CONTROL)
+        assert k.read(0, 1) == 0x44
+        assert vmm.testing.Interrupts.count(KEYBOARD_IRQ) == 0
+    }
+}
+
+test "Ctrl+Alt+Del arrives a byte at a time and never overflows" {
+    provide { vmm.testing.Irq.Count() } {
+        let k = Keyboard.new()
+        for _ in 0..4 { assert k.ctrl_alt_del() }
+        assert !k.ctrl_alt_del()
+        for code in CTRL_ALT_DEL { assert k.read(0, 1) == code }
+        assert vmm.testing.Interrupts.count(KEYBOARD_IRQ) == 8
+        assert k.ctrl_alt_del()
+    }
+}
+
+test "the keyboard acknowledges any command" {
+    provide { vmm.testing.Irq.Count() } {
+        let k = Keyboard.new()
+        for byte in 0..256 { k.write(0, 1, byte.to_u8()) }
+        assert k.read(0, 1) == ACK && k.read(0, 1) == 0
+        assert k.read(0, 4) == 0
+        assert vmm.testing.Interrupts.count(KEYBOARD_IRQ) == 256
+    }
+}
+
+test "a snapshot keeps what was typed and the command under way" {
+    provide { vmm.testing.Irq.Count() } {
+        let k = Keyboard.new()
+        k.write(4, 1, CMD_WRITE_CONTROL)
+        k.write(0, 1, 0x44)
+        let _ = k.ctrl_alt_del()
+        k.write(4, 1, CMD_WRITE_OUTPUT)
+        let copy = Keyboard.restore(k.save())?
+        for code in CTRL_ALT_DEL { assert copy.read(0, 1) == code }
+        copy.write(0, 1, 0x45)
+        copy.write(4, 1, CMD_READ_OUTPUT)
+        assert copy.read(0, 1) == 0x45
+        copy.write(4, 1, CMD_READ_CONTROL)
+        assert copy.read(0, 1) == 0x44
+    }
+}
+
+test "a keyboard that can't be is refused" {
+    let full = Keyboard.new().save()
+    while full.len() < 4 + BUFFER_SIZE { full.push(0) }
+    assert (try Keyboard.restore(full)) is .Ok(_)
+    full.push(0)
+    assert (try Keyboard.restore(full)) is .Err(_)
+    assert (try Keyboard.restore([0, 0, 0])) is .Err(_)
+    assert (try Keyboard.restore([0, 0, 2, 0])) is .Err(_)
+}

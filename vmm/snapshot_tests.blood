@@ -1,0 +1,195 @@
+namespace vmm.snapshot
+
+priv const KVM: u32 = KVM_ARM64
+priv const MIB: u64 = 1 << 20
+
+priv fn config(cpus: u16) -> vmm.config.Config {
+    vmm.config.Config {
+        drives: []
+        boot_source: .Some(vmm.config.BootSource { kernel_image_path: "/kernel" })
+        machine: vmm.config.Machine { vcpu_count: cpus, mem_size_mib: 256 }
+    }
+}
+
+priv fn block() -> vmm.virtio.Device { vmm.virtio.Device.new(vmm.virtio.ID_BLOCK, 4, 0, [1, 2, 3, 4], [256]) }
+
+priv fn sample() -> State {
+    State {
+        config: config(2)
+        memory: [Extent { guest: vmm.layout.DRAM_START, size: 256 * MIB }]
+        cpus: [Cpu { clock: [9], registers: [1, 2, 3] }, Cpu { off: true }]
+        gic: [4, 5]
+        taken_at: 77
+        serial: vmm.serial.Uart.new().save()
+        platform: [6]
+        devices: [block().save()]
+    }
+}
+
+/// `file` with its checksum made right again, as an attacker would.
+priv fn resealed(file: [u8]) -> Vec<u8> {
+    let body = file[..file.len() - 4].to_vec()
+    body.push_u32_le(std.hash.crc32(body))
+    body
+}
+
+test "a state survives the round trip" {
+    let s = decode(sample().encode(KVM), KVM)?
+    assert s.config.machine.vcpu_count == 2
+    assert s.config.boot_source is .Some(source) && source.kernel_image_path == "/kernel"
+    assert s.memory_size() == 256 * MIB
+    assert s.cpus[0].registers == [1, 2, 3]
+    assert !s.cpus[0].off && s.cpus[1].off
+    assert s.gic == [4, 5]
+    assert s.taken_at == 77
+    assert s.platform == [6]
+    let d = block()
+    d.restore(s.devices[0])?
+}
+
+test "another version, platform or kind of file is refused" {
+    let file = sample().encode(KVM)
+    assert (try decode(file, 2)) is .Err(.Platform { found: 1 })
+    assert (try decode(b"not a snapshot, but long enough to be read", KVM)) is .Err(.NotASnapshot)
+    file.put_u32_le(8, 9)
+    assert (try decode(file, KVM)) is .Err(.Version { found: 9 })
+}
+
+test "every truncation is refused" {
+    let file = sample().encode(KVM)
+    for n in 0..file.len() {
+        assert (try decode(file[..n], KVM)) is .Err(_)
+        // A forged length and checksum still leave a part missing.
+        if n < 28 { continue }
+        let forged = file[..n].to_vec()
+        forged.put_u64_le(16, n - 28)
+        assert (try decode(resealed(forged), KVM)) is .Err(_)
+    }
+}
+
+test "every changed byte fails the checksum" {
+    let file = sample().encode(KVM)
+    for i in 24..file.len() {
+        file[i] ^= 0x40
+        assert (try decode(file, KVM)) is .Err(.Checksum)
+        file[i] ^= 0x40
+    }
+}
+
+test "a forged checksum never traps the reader" {
+    let file = sample().encode(KVM)
+    let refused: u64 = 0
+    for i in 24..file.len() - 4 {
+        for bits in [0xffu8, 0x80u8, 0x01u8] {
+            file[i] ^= bits
+            if (try decode(resealed(file), KVM)) is .Ok(s) {
+                let d = block()
+                for saved in s.devices { let _ = try d.restore(saved) }
+                let _ = try vmm.serial.Uart.restore(s.serial)
+            } else {
+                refused += 1
+            }
+            file[i] ^= bits
+        }
+    }
+    assert refused > 0
+}
+
+test "parts that contradict each other are refused" {
+    let few = sample()
+    few.config.machine.vcpu_count = 3
+    assert (try decode(few.encode(KVM), KVM)) is .Err(.Contents)
+    let low = sample()
+    low.memory[0].guest = 0
+    assert (try decode(low.encode(KVM), KVM)) is .Err(.Contents)
+    let huge = sample()
+    huge.memory[0].size = u64.MAX - 0xffff
+    assert (try decode(huge.encode(KVM), KVM)) is .Err(.Contents)
+    let odd = sample()
+    odd.memory[0].size += 1
+    assert (try decode(odd.encode(KVM), KVM)) is .Err(.Contents)
+    let overlapping = sample()
+    overlapping.memory.push(overlapping.memory[0])
+    assert (try decode(overlapping.encode(KVM), KVM)) is .Err(.Contents)
+    let none = sample()
+    none.memory.clear()
+    assert (try decode(none.encode(KVM), KVM)) is .Err(.Contents)
+}
+
+/// `s` as an x86-64 host would write it, with `mib` of RAM.
+priv fn on_x86(mib: u64) -> State {
+    let s = sample()
+    s.config.machine.mem_size_mib = mib
+    s.memory = [Extent { guest: r.at, size: r.len } for r in vmm.x86.ram(mib * MIB)]
+    s
+}
+
+test "x86-64 RAM goes around the hole below 4 GiB" {
+    for mib in [128u64, 3072, 3584, 300 << 10] {
+        let s = on_x86(mib)
+        assert decode(s.encode(KVM_X86_64), KVM_X86_64)?.memory_size() == mib * MIB
+        // Hotplugged memory comes after it, whatever its address.
+        s.memory.push(Extent { guest: 1 << 45, size: 128 * MIB })
+        if s.memory.len() <= MAX_EXTENTS { assert (try decode(s.encode(KVM_X86_64), KVM_X86_64)) is .Ok(_) }
+    }
+    let through = on_x86(3584)
+    through.memory = [Extent { guest: 0, size: 3584 * MIB }]
+    assert (try decode(through.encode(KVM_X86_64), KVM_X86_64)) is .Err(.Contents)
+    let low_only = on_x86(3584)
+    low_only.memory.truncate(1)
+    assert (try decode(low_only.encode(KVM_X86_64), KVM_X86_64)) is .Err(.Contents)
+    let inside = on_x86(3584)
+    inside.memory.push(Extent { guest: 1 << 30, size: 128 * MIB })
+    assert (try decode(inside.encode(KVM_X86_64), KVM_X86_64)) is .Err(.Contents)
+    for mib in [0u64, 1 << 44, u64.MAX] {
+        let forged = on_x86(256)
+        forged.config.machine.mem_size_mib = mib
+        assert (try decode(forged.encode(KVM_X86_64), KVM_X86_64)) is .Err(.Contents)
+    }
+}
+
+test "x86-64 and arm64 refuse each other's state" {
+    let x86 = on_x86(256).encode(KVM_X86_64)
+    assert (try decode(x86, KVM_ARM64)) is .Err(.Platform { found: 3 })
+    assert (try decode(x86, HVF_ARM64)) is .Err(.Platform { found: 3 })
+    assert (try decode(sample().encode(KVM), KVM_X86_64)) is .Err(.Platform { found: 1 })
+    // The platform alone doesn't make arm64's memory fit.
+    assert (try decode(sample().encode(KVM_X86_64), KVM_X86_64)) is .Err(.Contents)
+}
+
+test "a device keeps its queues and refuses another device's state" {
+    let d = block()
+    d.status = 15
+    d.acked = d.features
+    d.queues[0].next_avail = 65535
+    d.queues[0].desc = 0x8000_1000
+    d.queues[0].ready = true
+    let copy = block()
+    copy.restore(d.save())?
+    assert copy.is_active()
+    assert copy.queues[0].next_avail == 65535
+    assert copy.queues[0].desc == 0x8000_1000
+    assert copy.queues[0].ready
+    let other = vmm.virtio.Device.new(vmm.virtio.ID_RNG, 4, 0, [1, 2, 3, 4], [256])
+    assert (try other.restore(d.save())) is .Err(_)
+    let two_queues = vmm.virtio.Device.new(vmm.virtio.ID_BLOCK, 4, 0, [1, 2, 3, 4], [256, 256])
+    assert (try two_queues.restore(d.save())) is .Err(_)
+    let read_only = vmm.virtio.Device.new(vmm.virtio.ID_BLOCK, 4, 1 << 5, [1, 2, 3, 4], [256])
+    assert (try read_only.restore(d.save())) is .Err(_)
+}
+
+test "the console keeps what was typed" {
+    provide { vmm.testing.Irq.Count() } {
+        let u = vmm.serial.Uart.new()
+        let _ = u.write(1, 1, 0)
+        let _ = u.write(7, 0x5a, 0)
+        let _ = u.type_in(b"hi", 0)
+        let copy = vmm.serial.Uart.restore(u.save())?
+        assert copy.read(7, 0) == 0x5a
+        assert copy.read(0, 0) == 'h'
+        assert copy.read(0, 0) == 'i'
+        assert copy.read(5, 0) & 1 == 0
+    }
+    assert (try vmm.serial.Uart.restore([1, 2])) is .Err(_)
+    assert (try vmm.serial.Uart.restore(std.bytes.Bytes.zeroed(8000).view_of())) is .Err(_)
+}

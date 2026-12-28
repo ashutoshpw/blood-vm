@@ -1,0 +1,85 @@
+namespace vmm.api
+
+priv fn read(text: str) -> Progress fails { NotHttp } { read_request(std.bytes.of_str(text), 100)? }
+
+priv fn error_of(text: str) -> str {
+    match try read(text) { .Ok(_) => "", .Err(e) => e.why.clone() }
+}
+
+test "a request ends where its body ends" {
+    let one = "PUT /logger HTTP/1.1\r\ncontent-LENGTH: 2\r\n\r\n{}"
+    let two = "${one}GET / HTTP/1.1\r\n\r\n"
+    let .Whole { request, used, expects } = read(two)? else { assert false; return }
+    assert request == Request { method: .Put, path: "/logger", body: [123, 125] }
+    assert used == one.len()
+    assert !expects
+    let .Whole { request: next, .. } = read(two[used..two.len()])? else { assert false; return }
+    assert next.method == .Get && next.path == "/" && next.body.is_empty()
+}
+
+test "every prefix of a request is just unfinished" {
+    let whole = "PUT /logger HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n{}"
+    for n in 0..whole.len() {
+        assert read(whole[0..n])? is .Partial { .. }
+    }
+    // Only a complete head tells that the client waits.
+    assert read(whole[0..whole.len() - 1])? == .Partial { expects: true }
+    assert read(whole[0..whole.len() - 3])? == .Partial { expects: false }
+}
+
+test "malformed requests are refused in Firecracker's words" {
+    assert error_of("GET / HTTP/2.0\r\n\r\n") == "Invalid HTTP Version: Unsupported HTTP version."
+    assert error_of("GET / HTTP/1.1 \r\n\r\n") == "Invalid HTTP Version: Unsupported HTTP version."
+    assert error_of("GET /\r\n\r\n") == "Invalid request."
+    assert error_of("\r\n\r\n") == "Invalid request."
+    assert error_of("get / HTTP/1.1\r\n\r\n") == "Invalid HTTP Method: Unsupported HTTP method."
+    assert error_of("GET  /version HTTP/1.1\r\n\r\n") == "Invalid URI: Empty URI not allowed."
+    assert error_of("GET / HTTP/1.1\r\nBroken\r\n\r\n") == "Invalid header. Reason: Header is incorrectly formatted. Key: Broken"
+    assert error_of("GET / HTTP/1.1\r\nAccept-Encoding: identity;q=0\r\n\r\n") == "Invalid header. Reason: Invalid value. Key:Accept-Encoding; Value:identity;q=0"
+}
+
+test "lengths can't be negative, huge or hidden" {
+    assert error_of("PUT / HTTP/1.1\r\nContent-Length: -1\r\n\r\n") == "Invalid header. Reason: Invalid value. Key:Content-Length; Value: -1"
+    assert error_of("PUT / HTTP/1.1\r\nContent-Length: 0x2\r\n\r\n").starts_with("Invalid header.")
+    assert error_of("PUT / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n").starts_with("Invalid header.")
+    assert error_of("PUT / HTTP/1.1\r\nContent-Length: 101\r\n\r\n") == "Request payload with size 101 is larger than the limit of 100 allowed by server."
+    assert error_of("PUT / HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n").starts_with("Request payload")
+    assert error_of("PUT / HTTP/1.1\r\nTransfer-Encoding: gzip, Chunked\r\n\r\n") == "Invalid request."
+}
+
+test "bytes without an end don't pile up" {
+    let long = "a".repeat(2000)
+    assert error_of(long) == "Invalid request."
+    assert error_of("GET /$long HTTP/1.1\r\n\r\n") == "Invalid request."
+    assert error_of("GET / HTTP/1.1\r\nX: $long").starts_with("Invalid header. Reason: Invalid content length. Header: X: aaa")
+    let many = "GET / HTTP/1.1\r\n"
+    for _ in 0..5000 { many.push("A: b\r\n") }
+    assert error_of(many) == "Invalid request."
+    assert (try read_request([71, 69, 84, 32, 255, 254, 13, 10], 100)) is .Err(_)
+}
+
+test "random bytes never trap the reader" {
+    let state: u64 = 7
+    let alphabet = std.bytes.of_str("GET /:\r\n\r\n HTTP/1.1Content-Length: 9{}\u{e9}")
+    for _ in 0..3000 {
+        let bytes: Vec<u8> = []
+        for _ in 0..120 {
+            state = (state * 1_103_515_245 + 12345) & 0x7fff_ffff
+            bytes.push(alphabet[(state >> 8) % alphabet.len()])
+        }
+        if (try read_request(bytes, 10)) is .Ok(.Whole { used, .. }) { assert used <= bytes.len() }
+    }
+}
+
+test "schemes and hosts are left out of the path" {
+    let .Whole { request, .. } = read("GET http://localhost/version HTTP/1.0\r\n\r\n")? else { assert false; return }
+    assert request.path == "/version"
+    let .Whole { request: bare, .. } = read("GET http://localhost HTTP/1.1\r\n\r\n")? else { assert false; return }
+    assert bare.path == ""
+}
+
+test "responses look like Firecracker's" {
+    assert Response.done().text() == "HTTP/1.1 204 \r\nServer: Firecracker API\r\nConnection: keep-alive\r\n\r\n"
+    assert Response.fault(400, "a \"b\"").text() == "HTTP/1.1 400 \r\nServer: Firecracker API\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"fault_message\":\"a \\\"b\\\"\"}"
+    assert (Response { status: 204, deprecated: true }).text().contains("\r\nDeprecation: true\r\n")
+}

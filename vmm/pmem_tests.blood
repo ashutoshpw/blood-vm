@@ -1,0 +1,66 @@
+namespace vmm.pmem
+
+const LINE: u32 = 9
+
+priv fn sample() -> Pmem { Pmem { file: vmm.DiskId { id: 0 }, at: 0x80_0000_0000, size: ALIGN } }
+
+test "files are rounded up to whole 2 MiB pieces" {
+    assert mapped_size(1) == ALIGN
+    assert mapped_size(ALIGN) == ALIGN
+    assert mapped_size(ALIGN + 1) == 2 * ALIGN
+}
+
+test "the guest is told where the memory is" {
+    let d = sample().device(LINE)
+    assert d.features == vmm.virtio.F_VERSION_1
+    assert d.load(0x104, 4) == 0x80
+    assert d.load(0x108, 4) == ALIGN
+}
+
+test "one flush answers every request taken before it" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.testing.Notes.Host() } {
+        let p = sample()
+        let d = p.device(LINE)
+        let _ = vmm.testing.start(mut d, d.features)
+        for i in 0..2u64 {
+            vmm.Ram.store32(vmm.testing.DATA + 64 + i * 4, 7)?
+            vmm.testing.submit(0, i * 2, [.{ at: vmm.testing.DATA, len: 4 }, .{ at: vmm.testing.DATA + 64 + i * 4, len: 4, write: true }])?
+        }
+        d.serve(0) { mut q => try p.serve(mut q) }
+        assert vmm.testing.Notes.asked() == [.Flush]
+        assert vmm.testing.answered(0)? == 2
+        assert vmm.testing.answer(0, 1)? == (2, 4)
+        assert vmm.Ram.load32(vmm.testing.DATA + 64)? == OK
+        assert vmm.Ram.load32(vmm.testing.DATA + 68)? == OK
+    }
+}
+
+test "a failed flush is reported, and hostile requests are answered empty" {
+    provide { vmm.Ram.Memory(vmm.testing.RINGS, vmm.testing.RING_MEMORY), vmm.testing.Irq.Count(), vmm.testing.Notes.Host() } {
+        let p = sample()
+        let d = p.device(LINE)
+        let _ = vmm.testing.start(mut d, d.features)
+        vmm.testing.Notes.refuse()
+        vmm.Ram.store32(vmm.testing.DATA + 8, 1)?
+        vmm.testing.submit(0, 0, [.{ at: vmm.testing.DATA, len: 4 }, .{ at: vmm.testing.DATA + 64, len: 4, write: true }])?
+        // An unknown request, one with no room for a status, and one that isn't there.
+        vmm.testing.submit(0, 2, [.{ at: vmm.testing.DATA + 8, len: 4 }, .{ at: vmm.testing.DATA + 68, len: 4, write: true }])?
+        vmm.testing.submit(0, 4, [.{ at: vmm.testing.DATA, len: 4 }])?
+        vmm.testing.submit(0, 5, [.{ at: 0, len: 4 }, .{ at: vmm.testing.DATA + 72, len: 4, write: true }])?
+        d.serve(0) { mut q => try p.serve(mut q) }
+        assert vmm.testing.answered(0)? == 4
+        assert vmm.Ram.load32(vmm.testing.DATA + 64)? == FAILED
+        for i in 1..4u64 { assert vmm.testing.answer(0, i)?.1 == 0 }
+        assert vmm.Ram.load32(vmm.testing.DATA + 68)? == 0
+        assert d.is_active()
+    }
+}
+
+test "there is one root device" {
+    let root: Vec<Config> = [Config { id: "a", path_on_host: "/a", root_device: true }]
+    check_root(root, false)?
+    check_root([Config { id: "b", path_on_host: "/b" }], true)?
+    assert (try check_root(root, true)) is .Err(SecondRoot { disk: true })
+    root.push(root[0].clone())
+    assert (try check_root(root, false)) is .Err(SecondRoot { disk: false })
+}
