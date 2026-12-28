@@ -1,0 +1,37 @@
+/// Writes what an x86-64 guest would find in its first MiB, for
+/// `tests/x86_tables.py` to examine. Usage: x86dump KERNEL OUT
+namespace x86dump
+
+const LOW: u64 = 1 << 20
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, vmm.BadAddress, vmm.x86.KernelError, vmm.x86.CommandLineTooLong } {
+    let args = std.os.args()
+    let file = std.sys.Fs.open(args[0], .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.size(file)?
+    let examined = try vmm.x86.Kernel.examine(size) { at, len =>
+        let part = std.bytes.Bytes.new()
+        let _ = try std.sys.Fs.read_at(file, at, len, mut part)
+        part.into_vec()
+    }
+    let kernel = match move examined {
+        .Ok(k) => k
+        .Err(e) => fail e
+    }
+    std.sys.Stdio.eprintln("entry ${kernel.entry} ${kernel.protocol} ${kernel.end}")
+    for p in kernel.pieces { std.sys.Stdio.eprintln("piece ${p.at} ${p.from} ${p.len}") }
+    let devices = vmm.x86.AcpiDevices.after(3)
+    let machine = vmm.x86.Machine { cpus: 4, ram_size: 5 << 30, command_line: "console=ttyS0 quiet", initrd: .Some((0x800_0000, 0x1234)), devices }
+    provide { vmm.Ram.Memory(0, LOW) } {
+        let context = machine.describe(kernel)?
+        let sregs: [u64; 39] = [0; 39]
+        vmm.x86.enter_protocol(mut sregs, vmm.x86.protocol_of(context))
+        let regs = vmm.x86.boot_registers(kernel.entry, vmm.x86.protocol_of(context))
+        for r in regs { std.sys.Stdio.eprintln("reg $r") }
+        for r in sregs { std.sys.Stdio.eprintln("sreg $r") }
+        let low: [u8; 0x10_0000] = [0; 0x10_0000]
+        vmm.Ram.read(0, mut low)?
+        std.sys.Fs.write(args[1], low.to_vec())?
+    }
+    0
+}

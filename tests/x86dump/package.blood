@@ -1,0 +1,6 @@
+Package {
+    name: "x86dump"
+    version: "0.1.0"
+    entry: "x86dump.main"
+    deps: [Dep { name: "vmm" }]
+}
