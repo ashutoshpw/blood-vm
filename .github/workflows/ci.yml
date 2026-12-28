@@ -1,0 +1,55 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    name: Linux (unit tests, KVM guests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: { persist-credentials: false }
+      - name: Install the compilers
+        run: tools/setup.sh && echo "$PWD/.toolchain/blood/bin" >> "$GITHUB_PATH"
+      - name: Unit tests
+        run: blood test vmm && blood test host
+      - name: Build for x86-64
+        run: PROGRAMS="bloodvm seccompiler jailer probe" tools/build-linux.sh x86_64
+      - name: Allow KVM
+        run: sudo chmod 666 /dev/kvm
+      - name: Download guests
+        run: tools/fetch-x86.sh
+      - name: Boot guests
+        run: tests/ci.sh terminal kvm net seccomp jailer mmds
+      - name: Snapshots
+        run: tests/ci.sh snapshot
+      - name: The README's quickstart
+        run: tests/quickstart.sh "$(tools/package.sh x86_64)"
+  arm64:
+    name: Linux arm64 (build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: { persist-credentials: false }
+      - name: Install the compilers
+        run: tools/setup.sh && echo "$PWD/.toolchain/blood/bin" >> "$GITHUB_PATH"
+      - run: tools/build-linux.sh aarch64
+  macos:
+    name: macOS (build, unit tests)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: { persist-credentials: false }
+      - name: Install the compilers
+        run: tools/setup.sh && echo "$PWD/.toolchain/blood/bin" >> "$GITHUB_PATH"
+      - run: tools/build-mac.sh
+      - run: blood test vmm && blood test host
