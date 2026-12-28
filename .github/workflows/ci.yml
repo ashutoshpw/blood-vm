@@ -2,48 +2,67 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   linux:
-    name: Linux (unit tests, KVM guests)
+    name: Linux ${{ matrix.arch }}
+    if: github.event.deleted != true
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: { persist-credentials: false }
       - name: Install the compilers
         run: tools/setup.sh && echo "$PWD/.toolchain/blood/bin" >> "$GITHUB_PATH"
+      - name: Stamp the monitor and jailer
+        if: github.event_name == 'push'
+        run: tools/stamp-release.sh
+      - name: Test release decisions offline
+        if: matrix.arch == 'x86_64'
+        run: tests/releases.sh
       - name: Unit tests
+        if: matrix.arch == 'x86_64'
         run: blood test vmm && blood test host
-      - name: Build for x86-64
-        run: PROGRAMS="bloodvm seccompiler jailer probe" tools/build-linux.sh x86_64
-      - name: Allow KVM
-        run: sudo chmod 666 /dev/kvm
-      - name: Download guests
-        run: tools/fetch-x86.sh
-      - name: Boot guests
-        run: tests/ci.sh terminal kvm net seccomp jailer mmds
-      - name: Snapshots
-        run: tests/ci.sh snapshot
-      - name: The README's quickstart
-        run: tests/quickstart.sh "$(tools/package.sh x86_64)"
-  arm64:
-    name: Linux arm64 (build)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with: { persist-credentials: false }
-      - name: Install the compilers
-        run: tools/setup.sh && echo "$PWD/.toolchain/blood/bin" >> "$GITHUB_PATH"
-      - run: tools/build-linux.sh aarch64
+      - name: Build and package
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          if [ "$ARCH" = x86_64 ]; then
+            export PROGRAMS="bloodvm seccompiler jailer probe"
+          fi
+          tools/build-linux.sh "$ARCH"
+          tools/package.sh "$ARCH"
+      - name: Boot guests and test the x86-64 package
+        if: matrix.arch == 'x86_64'
+        run: |
+          sudo chmod 666 /dev/kvm
+          tools/fetch-x86.sh
+          tests/ci.sh terminal kvm net seccomp jailer mmds
+          tests/ci.sh snapshot
+          tests/quickstart.sh .build/dist/*.tgz
+      - name: Upload the Linux package
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.arch }}
+          path: .build/dist/*.tgz
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
   macos:
     name: macOS (build, unit tests)
+    if: github.event.deleted != true
     runs-on: macos-15
     timeout-minutes: 20
     steps:
@@ -53,3 +72,10 @@ jobs:
         run: tools/setup.sh && echo "$PWD/.toolchain/blood/bin" >> "$GITHUB_PATH"
       - run: tools/build-mac.sh
       - run: blood test vmm && blood test host
+  release:
+    if: github.event_name == 'push' && github.event.deleted != true
+    needs: [linux, macos]
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/release.yml

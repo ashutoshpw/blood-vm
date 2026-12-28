@@ -1,43 +1,25 @@
 name: Release
-on:
-  push:
-    tags: ["v*"]
+on: workflow_call
 permissions:
-  contents: read
+  contents: write
+  actions: read
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with: { persist-credentials: false }
-      - name: Install the compilers
-        run: tools/setup.sh && echo "$PWD/.toolchain/blood/bin" >> "$GITHUB_PATH"
-      - run: blood test vmm && blood test host
-      - name: Build
-        run: |
-          PROGRAMS="bloodvm seccompiler jailer probe" tools/build-linux.sh x86_64
-          tools/build-linux.sh aarch64
-      - name: Test the x86-64 programs
-        run: sudo chmod 666 /dev/kvm && tools/fetch-x86.sh && tests/ci.sh kvm seccomp jailer snapshot
-      - name: Pack
-        run: |
-          tools/package.sh x86_64
-          tools/package.sh aarch64
-          tests/quickstart.sh ".build/dist/bloodvm-$GITHUB_REF_NAME-x86_64.tgz"
-          cd .build/dist && sha256sum *.tgz > SHA256SUMS && cat SHA256SUMS
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: dist, path: .build/dist, include-hidden-files: true, if-no-files-found: error }
   publish:
-    needs: build
+    if: github.event_name == 'push' && github.event.deleted != true
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: { persist-credentials: false }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: { name: dist, path: dist }
-      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --title "BloodVM $GITHUB_REF_NAME" --notes-file "docs/releases/$GITHUB_REF_NAME.md" dist/*
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: Publish tested Linux packages
+        run: tools/publish-release.sh
         env:
           GH_TOKEN: ${{ github.token }}
