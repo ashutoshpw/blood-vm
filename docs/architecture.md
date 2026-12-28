@@ -1,5 +1,24 @@
 # How BloodVM runs a microVM
 
+## Where Firecracker fits
+
+BloodVM and Firecracker are separate implementations of the VMM layer. A Linux deployment chooses one monitor for each microVM.
+
+```text
+Existing deployment     API client  →  Firecracker  →  KVM  →  hardware
+BloodVM deployment      API client  →  BloodVM      →  KVM  →  hardware
+```
+
+The arrows trace control from the client to the host. The guest runs under the selected monitor. The client can reuse supported API calls because BloodVM implements the request handlers itself.
+
+1. [The API parser](../vmm/api/request.blood) maps `InstanceStart` to BloodVM’s internal `Start` action.
+2. [The boot path](../bloodvm/boot.blood) calls `host.Hypervisor.create_vm`. Staging can complete this step before the start request arrives.
+3. [The Linux backend](../host/kvm.blood) issues `KVM_RUN` on a vCPU file descriptor. On Apple silicon Macs, the [macOS backend](../host/hvf.blood) calls Hypervisor.framework.
+
+The [monitor package](../bloodvm/package.blood) depends on `vmm` and `host`. The [Linux archive](../tools/package.sh) ships BloodVM’s own monitor, jailer and seccomp compiler. [Test setup](../tools/fetch-x86.sh) downloads upstream Firecracker separately for comparisons. The [compatibility table](status.md#firecracker-and-bloodvm) covers the limits of reusing clients and artifacts.
+
+## Process and packages
+
 Each microVM has one monitor process. The main thread handles host events, and each virtual CPU (vCPU) has a thread that runs guest code. The threads share a reference-counted `Board` with a separate lock for each device.
 
 | Package | Responsibility |

@@ -1,6 +1,32 @@
 # Compatibility and test coverage
 
-BloodVM targets Firecracker 1.19. Use this page to check whether a workload fits your host and to find the tests for it.
+BloodVM runs guests independently and targets a subset of Firecracker 1.19’s external interfaces. You can replace the monitor for supported workloads. Check the features, host and saved artifacts your deployment depends on first.
+
+## Firecracker and BloodVM
+
+| Capability | Firecracker 1.19 | BloodVM v0.1.0 |
+| --- | --- | --- |
+| Monitor implementation | Rust | Blood with a small C helper |
+| Linux KVM, x86-64 and arm64 | Supported | Supported on both architectures |
+| Native macOS backend | Unavailable | Hypervisor.framework on Apple silicon, without guest networking |
+| Linux microVMs and virtio devices | Supported | Supported with the device limits below |
+| API, CLI and JSON configuration | Reference implementation | Partial compatibility, including `InstanceStart` |
+| Full and differential snapshots | Firecracker state format | BloodVM state format, incompatible with Firecracker state files |
+| Live memory preparation via `PUT /snapshot/prepare` | No such endpoint | Linux KVM with dirty tracking |
+| Working sets via `PUT /snapshot/working-set` | No such endpoint | Linux file-backed restores |
+| CPU templates and PCI | Supported | Unavailable |
+| Asynchronous block I/O and vhost-user block | Supported on compatible hosts | Unavailable |
+| GDB | Optional build feature | Unavailable |
+| Security assurance | Established project with a [published security policy](https://github.com/firecracker-microvm/firecracker/security/policy) | Experimental, no independent security audit. Use trusted guests only. |
+
+See the upstream [API specification](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/src/firecracker/swagger/firecracker.yaml) and [build features](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/src/firecracker/Cargo.toml) for the comparison baseline.
+
+### Switching an existing workload
+
+1. Check your device types, CPU configuration and flags against the [unsupported features](#unsupported-features). Test your actual requests and error handling. The recorded parity run is a sample, and the [comparison script](../tests/parity.py) can accept incomplete transcripts.
+2. Start a fresh guest from a compatible kernel and disk image. BloodVM validates its own [snapshot header](../vmm/snapshot.blood). Create new snapshots after the switch.
+3. If you use custom seccomp filters, compile them with BloodVM’s `seccompiler`. Firecracker’s compiled filters use a different format.
+4. Point your client at BloodVM’s Unix socket and verify startup, I/O and shutdown with a trusted test workload before moving other guests.
 
 **Verified** means a test passed on the listed configuration. **Built** means the code compiled but the behavior still needs testing. Results describe the recorded test runs. They do not establish that BloodVM can safely run untrusted guests.
 

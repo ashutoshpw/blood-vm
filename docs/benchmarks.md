@@ -1,5 +1,7 @@
 # BloodVM and Firecracker benchmarks
 
+Each run used one of two independent monitors to run the guest. The Firecracker binary is needed only for the comparison.
+
 The clearest improvements in these tests were shorter guest pauses during snapshots, smaller snapshot files and faster first writes to empty memory after restore. End-to-end startup and application restore times were generally similar. BloodVM used more private monitor memory in most configurations.
 
 **All results use nested KVM.** The tests alternated BloodVM and the official Firecracker 1.19.0 binary on the same host with the same guest and seccomp enabled. Neither bare-metal nor Intel hosts were measured. Nested virtualization makes VM exits particularly expensive, so improvements from avoiding exits may be smaller on bare metal.
