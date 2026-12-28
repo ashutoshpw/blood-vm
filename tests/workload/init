@@ -1,0 +1,7 @@
+#!/bin/sh
+# Init of the workload's guest: two web services on a root that stays unchanged.
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t tmpfs tmp /tmp
+ip link set lo up
+python3 /srv/service.py &
+node /srv/service.js &
+wait
