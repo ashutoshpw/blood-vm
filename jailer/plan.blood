@@ -1,0 +1,98 @@
+/// What the command line asks for, checked before anything is touched.
+namespace jailer
+
+/// Isolates a microVM monitor and drops its privileges. Arguments after -- go to the monitor
+@derive(cli.Command)
+@cli.Command(name: "jailer")
+pub struct Options {
+    /// Jail ID
+    pub id: str
+    /// File path to exec into
+    pub exec_file: str
+    /// The user identifier the jailer switches to
+    pub uid: u32
+    /// The group identifier the jailer switches to
+    pub gid: u32
+    /// The base folder where chroot jails are located
+    pub chroot_base_dir: str = "/srv/jailer"
+    /// Path to the network namespace this microVM should join
+    pub netns: Option<str>
+    /// Call setsid() and send the standard streams to /dev/null
+    pub daemonize: bool
+    /// Exec into a new PID namespace
+    pub new_pid_ns: bool
+    /// Cgroup file and value, <file>=<value>, such as cpu.shares=10. May be repeated
+    pub cgroup: Vec<str>
+    /// Limit, <resource>=<value>, where the resource is fsize or no-file. May be repeated
+    pub resource_limit: Vec<str>
+    /// The cgroup hierarchy to use: 1 or 2
+    pub cgroup_version: str = "1"
+    /// Cgroup to put the microVM's cgroup under [default: the exec file's name]
+    pub parent_cgroup: Option<str>
+}
+
+/// A request the jailer won't carry out, or a step that failed.
+@derive(Eq, Show)
+pub struct Refused { pub why: str }
+
+/// `<cgroup_file>=<value>`.
+@derive(Eq, Show)
+pub struct Setting { pub file: str, pub value: str }
+
+@derive(Copy, Eq, Show)
+pub struct Limits { pub file_size: Option<u64> = .None, pub files: u64 = 2048 }
+
+pub fn Options.check(o: Options) fails { Refused } {
+    if !vmm.is_instance_id(o.id) {
+        fail Refused { why: "Invalid instance ID: it takes 1 to 64 letters, digits and hyphens" }
+    }
+    if o.cgroup_version != "1" && o.cgroup_version != "2" {
+        fail Refused { why: "${o.cgroup_version} is an invalid cgroup version specifier" }
+    }
+    if o.parent_cgroup is .Some(path) && !stays_below(path) {
+        fail Refused { why: "Parent cgroup path is invalid. Path should not be absolute or contain '..' or '.'" }
+    }
+}
+
+/// Whether joining `path` to a folder names something inside it.
+pub fn stays_below(path: str) -> bool {
+    !path.starts_with("/") && path.split("/").all({ part => part != "." && part != ".." })
+}
+
+pub fn parse_settings(texts: [str]) -> Vec<Setting> fails { Refused } {
+    let settings: Vec<Setting> = []
+    for text in texts {
+        let parts = text.split("=")
+        if parts.len() != 2 || parts[1] == "" { fail Refused { why: "Invalid format for cgroups: $text" } }
+        if !stays_below(parts[0]) || !parts[0].contains(".") { fail Refused { why: "Cgroup invalid file: $text" } }
+        settings.push(Setting { file: parts[0].clone(), value: parts[1].clone() })
+    }
+    settings
+}
+
+/// The cgroup controller a file belongs to: `cpuset` for `cpuset.cpus`.
+pub fn Setting.controller(s: Setting) -> str { s.file.split(".")[0].clone() }
+
+pub fn parse_limits(texts: [str]) -> Limits fails { Refused } {
+    let limits = Limits {}
+    for text in texts {
+        let parts = text.split("=")
+        if parts.len() != 2 { fail Refused { why: "Invalid format for resources limits: $text" } }
+        let value = std.num.parse_u64(parts[1]) ?? fail Refused { why: "Invalid limit value for resource: $text" }
+        match parts[0] {
+            "fsize" => { limits.file_size = .Some(value) }
+            "no-file" => { limits.files = value }
+            other => fail Refused { why: "Invalid resource argument: $other" }
+        }
+    }
+    limits
+}
+
+/// The minor number of the misc device `name` in the text of `/proc/misc`.
+pub fn misc_minor(text: str, name: str) -> Option<u64> {
+    for line in text.lines() {
+        let fields = line.split_whitespace()
+        if fields.len() == 2 && fields[1] == name { return (try std.num.parse_u64(fields[0])).ok() }
+    }
+    .None
+}

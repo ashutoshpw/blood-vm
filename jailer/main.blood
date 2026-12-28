@@ -1,0 +1,102 @@
+/// Starts a monitor the way Firecracker's jailer does: in its own folder, namespaces
+/// and cgroups, as an unprivileged user, with nothing inherited.
+namespace jailer
+
+const VERSION: str = "0.1.0"
+const DEV_NULL: str = "/dev/null"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if !(std.os.target() is .Linux) { return complain("the jailer needs Linux") }
+    let all = std.os.args()
+    // What follows `--` is the monitor's.
+    let end = all.find_index({ a => a == "--" }) ?? all.len()
+    let o = try { cli.parse_versioned<Options>("jailer", VERSION, all[..end].to_vec())? } catch { u => return cli.report(move u) }
+    let extra: view [str] = if end < all.len() { all[end + 1..] } else { all[end..] }
+    provide { Sys } {
+        try { run(o, extra)?; 1 } catch {
+            Refused { why } => complain(why)
+            std.sys.IoError { path, kind, .. } => complain("$path: $kind")
+            std.Malformed { .. } => complain("a system file isn't UTF-8")
+        }
+    }
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("jailer: $why")
+    1
+}
+
+/// Never returns if it succeeds.
+priv fn run(o: Options, extra: [str]) needs { Sys, std.sys.Fs, std.sys.Stdio } fails { Refused, std.sys.IoError, std.Malformed } {
+    let started = monotonic_us()
+    let started_cpu = cpu_us()
+    close_inherited()?
+    o.check()?
+    let settings = parse_settings(o.cgroup)?
+    let limits = parse_limits(o.resource_limit)?
+    let user = User { uid: o.uid, gid: o.gid }
+
+    let exec_file = std.sys.Fs.resolve(o.exec_file)?
+    if !(std.sys.Fs.stat(exec_file)?.kind is .File) { fail Refused { why: "$exec_file is not a file" } }
+    let base = std.sys.Fs.resolve(o.chroot_base_dir)?
+    if !(std.sys.Fs.stat(base)?.kind is .Dir) { fail Refused { why: "$base is not a directory" } }
+    let name = std.path.file_name(exec_file) ?? ""
+    let folder = "$base/$name/${o.id}/root"
+
+    std.sys.Fs.make_dir_all(folder)?
+    if o.netns is .Some(path) { join_network(path)? }
+    enter_cgroup(settings, o.cgroup_version, o.parent_cgroup ?? name, o.id, Sys.getpid())?
+    copy_program(exec_file, "$folder/$name")?
+    // After the copy, which may be larger than what the monitor may write.
+    limit(limits)?
+    let userfault = misc_minor(std.sys.Fs.read_text("/proc/misc") ?? "", "userfaultfd")
+    let null = std.sys.Fs.open(DEV_NULL, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move null)
+
+    let cpu_files = read_cpu_files()?
+
+    enter(folder)?
+    // Ownership changes here, inside the jail, where no path leads out.
+    give("/$name", user)?
+    furnish(user, userfault)?
+
+    provide_cpu_files(cpu_files, user)?
+
+    // A fork starts this clock again.
+    let spent_cpu = cpu_us() - started_cpu
+    if o.daemonize { daemonize(null.borrow())? }
+    let pid_file = "/$name.pid"
+    if o.new_pid_ns {
+        let child = fork_pid_namespace()?
+        if child != 0 {
+            create(pid_file, "$child")?
+            Sys.exit(0)
+        }
+    } else {
+        create(pid_file, "${Sys.getpid()}")?
+    }
+    let args: Vec<str> = [
+        "--id", o.id.clone(),
+        "--start-time-us", "$started",
+        "--start-time-cpu-us", "${cpu_us()}",
+        "--parent-cpu-time-us", "$spent_cpu"
+    ]
+    for arg in extra { args.push(arg.clone()) }
+    exec("/$name", args, user)?
+}
+
+/// Fails if the file is there: the jail was used before.
+pub fn create(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, std.bytes.of_str(text))?
+}
+
+/// Copies the monitor, so that jails share no memory through its pages. The copy
+/// must be a new file: one waiting there could be a link to something else.
+priv fn copy_program(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode = std.sys.Fs.stat(from)?.mode.to_u32() & 0x1ff
+    let copy = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move copy)
+    std.sys.Fs.write_all(copy, std.sys.Fs.read(from)?)?
+}

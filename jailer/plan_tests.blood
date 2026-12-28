@@ -1,0 +1,42 @@
+namespace jailer
+
+priv fn options(more: [str]) -> Options fails { cli.Usage } {
+    let args: Vec<str> = ["--id", "vm-1", "--exec-file", "/bin/bloodvm", "--uid", "123", "--gid", "100"]
+    for arg in more { args.push(arg.clone()) }
+    cli.parse<Options>(args)?
+}
+
+priv fn refused(more: [str]) -> bool {
+    try { options(more)?.check()?; false } catch { cli.Usage { .. } => true, Refused { .. } => true }
+}
+
+test "the command line follows Firecracker's jailer" {
+    let o = options(["--cgroup", "cpu.shares=10", "--cgroup=cpuset.cpus=0-3", "--daemonize", "--resource-limit", "no-file=64"])?
+    assert o.id == "vm-1" && o.uid == 123 && o.gid == 100 && o.daemonize && !o.new_pid_ns
+    assert o.chroot_base_dir == "/srv/jailer" && o.cgroup_version == "1"
+    assert parse_settings(o.cgroup)? == [Setting { file: "cpu.shares", value: "10" }, Setting { file: "cpuset.cpus", value: "0-3" }]
+    assert parse_limits(o.resource_limit)? == Limits { files: 64 }
+    assert !refused([])
+}
+
+test "paths that lead out of the jail are refused" {
+    assert refused(["--parent-cgroup", "/abs"])
+    assert refused(["--parent-cgroup", "a/../../b"])
+    assert !refused(["--parent-cgroup", "a/b"])
+    assert refused(["--cgroup-version", "3"])
+    for text in ["../cpu.shares=1", "/cpu.shares=1", "cpu/../../x.y=1", "cpu=1", "cpu.shares", "cpu.shares=", "a.b=1=2"] {
+        assert (try parse_settings([text.clone()])) is .Err(_)
+    }
+}
+
+test "limits take only what Firecracker takes" {
+    assert parse_limits(["fsize=250000000"])? == Limits { file_size: .Some(250_000_000), files: 2048 }
+    for text in ["fsize", "fsize=", "fsize=x", "nofile=1", "no-file=-1"] { assert (try parse_limits([text.clone()])) is .Err(_) }
+}
+
+test "misc devices are found by their whole name" {
+    let text = " 61 network_throughput\n126 userfaultfd\n232 kvm\n"
+    assert misc_minor(text, "kvm") == .Some(232)
+    assert misc_minor(text, "userfaultfd") == .Some(126)
+    assert misc_minor(text, "user") == .None
+}

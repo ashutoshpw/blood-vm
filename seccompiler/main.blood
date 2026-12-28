@@ -1,0 +1,61 @@
+/// Compiles Firecracker's JSON system call filters for `bloodvm --seccomp-filter`.
+namespace seccompiler
+
+@derive(cli.Command)
+@cli.Command(name: "seccompiler")
+pub struct Options {
+    /// The computer architecture where the BPF program runs. Supported architectures: x86_64, aarch64
+    @cli.Command(short: "t") pub target_arch: str
+    /// File path of the JSON input
+    @cli.Command(short: "i") pub input_file: str
+    /// Path of the output file
+    @cli.Command(short: "o") pub output_file: str = "seccomp_binary_filter.out"
+    /// Deprecated! Drops all argument checks. Not recommended
+    @cli.Command(short: "b") pub basic: bool
+    /// Write each thread's raw BPF to its own `<thread>.bpf` beside the output file instead
+    pub split_output: bool
+}
+
+@derive(Show)
+pub struct Refused { pub why: str }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let o = try { cli.parse<Options>(std.os.args())? } catch { u => return cli.report(move u) }
+    try { compile(o)?; 0 } catch {
+        Refused { why } => complain(why)
+        std.sys.IoError { path, kind, .. } => complain("$path: $kind")
+        std.Malformed { .. } => complain("${o.input_file} isn't UTF-8")
+        std.json.Bad { at, field, expected, .. } => complain("${o.input_file}: expected $expected at byte $at${if field is .Some(f) { ", in \"$f\"" } else { "" }}")
+        vmm.seccomp.Error.UnknownSyscall { name } => complain("${o.target_arch} has no system call `$name`")
+        vmm.seccomp.Error.BadCondition { syscall, index, why } => complain("system call `$syscall`, argument $index: $why")
+        vmm.seccomp.Error.TooLong { .. } => complain("a filter is longer than the kernel's ${vmm.seccomp.MAX_INSTRUCTIONS} instructions")
+    }
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("seccompiler: $why")
+    1
+}
+
+priv fn compile(o: Options) needs { std.sys.Fs } fails { Refused, std.sys.IoError, std.Malformed, std.json.Bad, vmm.seccomp.Error } {
+    let arch: vmm.seccomp.Arch = match o.target_arch.ascii_lower_str() {
+        "x86_64" => .X86_64
+        "aarch64" => .Aarch64
+        other => fail Refused { why: "unknown architecture $other" }
+    }
+    let programs = Map.new<str, Vec<u64>>()
+    for (thread, filter) in move std.json.decode<Map<str, vmm.seccomp.Filter>>(std.sys.Fs.read_text(o.input_file)?)?.into_entries() {
+        if o.basic { for rule in mut filter.filter { rule.args = .None } }
+        programs.insert(thread, vmm.seccomp.compile(filter, arch)?)
+    }
+    if !o.split_output {
+        std.sys.write_text(o.output_file, std.json.encode(programs))?
+        return
+    }
+    let folder = std.path.parent(o.output_file) ?? "."
+    for (thread, code) in move programs.into_entries() {
+        let raw = std.bytes.Bytes.zeroed(code.len() * 8)
+        for i in 0..code.len() { raw.put_u64_le(i * 8, code[i]) }
+        std.sys.Fs.write(std.path.join(folder, "$thread.bpf"), raw.into_vec())?
+    }
+}

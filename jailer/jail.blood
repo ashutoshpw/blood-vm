@@ -1,0 +1,180 @@
+/// The system calls that build the jail and start the monitor in it.
+namespace jailer
+
+pub extern service Sys {
+    fn syscall(number: i64, ...a: u64, b: u64, c: u64) -> i64 fails { std.os.Errno } = "syscall";
+    fn pivot_root(number: i64, ...new_root: std.ffi.CStr, old_root: std.ffi.CStr) -> i64 fails { std.os.Errno } = "syscall";
+    fn clock_gettime(clock: i32, @ptr mut time: [u64]) -> i32 = "clock_gettime";
+    fn getpid() -> i32 = "getpid";
+    fn getsid(pid: i32) -> i32 = "getsid";
+    fn setsid() -> i32 fails { std.os.Errno } = "setsid";
+    fn fork() -> i32 fails { std.os.Errno } = "fork";
+    fn exit(code: i32) = "_exit";
+    fn execve(path: std.ffi.CStr, @ptr args: [u64], @ptr env: [u64]) -> i32 fails { std.os.Errno } = "execve";
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+    fn setrlimit(resource: i32, @ptr limit: [u64]) -> i32 fails { std.os.Errno } = "setrlimit";
+    fn setns(fd: i32, kind: i32) -> i32 fails { std.os.Errno } = "setns";
+    fn unshare(flags: i32) -> i32 fails { std.os.Errno } = "unshare";
+    fn mount(source: std.ffi.CStr, target: std.ffi.CStr, kind: std.ffi.CStr, flags: u64, data: u64) -> i32 fails { std.os.Errno } = "mount";
+    fn umount2(target: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "umount2";
+    fn chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir";
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdir";
+    fn rmdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rmdir";
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    fn chown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "chown";
+    fn mknod(path: std.ffi.CStr, mode: u32, device: u64) -> i32 fails { std.os.Errno } = "mknod";
+    fn setgroups(count: u64, groups: u64) -> i32 fails { std.os.Errno } = "setgroups";
+    fn setgid(gid: u32) -> i32 fails { std.os.Errno } = "setgid";
+    fn setuid(uid: u32) -> i32 fails { std.os.Errno } = "setuid";
+}
+
+const CLOSE_RANGE: i64 = 436
+const CLOSE_RANGE_UNSHARE: u64 = 2
+
+const CLONE_NEWNS: i32 = 0x0002_0000
+const CLONE_NEWPID: i32 = 0x2000_0000
+const CLONE_NEWNET: i32 = 0x4000_0000
+
+const MS_BIND: u64 = 0x1000
+const MS_REC: u64 = 0x4000
+const MS_SLAVE: u64 = 0x8_0000
+const MNT_DETACH: i32 = 2
+
+const RLIMIT_FSIZE: i32 = 1
+const RLIMIT_NOFILE: i32 = 7
+
+/// `S_IFCHR`, readable and writable by the owner.
+const DEVICE_MODE: u32 = 0x2180
+/// `rwx------`.
+const FOLDER_MODE: u32 = 0x1c0
+const MISC_MAJOR: u64 = 10
+
+const CLOCK_MONOTONIC: i32 = 1
+const CLOCK_PROCESS_CPU: i32 = 2
+
+/// Who runs inside the jail.
+@derive(Copy)
+pub struct User { pub uid: u32, pub gid: u32 }
+
+/// Closes every descriptor but the standard streams.
+pub fn close_inherited() needs { Sys } fails { Refused } {
+    let _ = on("close inherited files", try Sys.syscall(CLOSE_RANGE, 3, 0xffff_ffff, CLOSE_RANGE_UNSHARE))?
+}
+
+pub fn limit(limits: Limits) needs { Sys } fails { Refused } {
+    if limits.file_size is .Some(n) { let _ = on("limit the file size", try Sys.setrlimit(RLIMIT_FSIZE, [n, n]))? }
+    let _ = on("limit the number of files", try Sys.setrlimit(RLIMIT_NOFILE, [limits.files, limits.files]))?
+}
+
+pub fn join_network(path: str) needs { Sys, std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let handle = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move handle)
+    let _ = on("join the network namespace", try Sys.setns(handle.borrow().raw_fd(), CLONE_NEWNET))?
+}
+
+/// Makes `folder` this process's whole file system.
+pub fn enter(folder: str) needs { Sys } fails { Refused } {
+    let _ = on("unshare into a new mount namespace", try Sys.unshare(CLONE_NEWNS))?
+    // `pivot_root` refuses while mounts propagate to the parent namespace.
+    let _ = on("change the propagation type to slave", try Sys.mount(c"", c"/", c"", MS_SLAVE | MS_REC, 0))?
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(folder) ?? fail Refused { why: "$folder can't be a path" }
+        // It also needs the new root to be a mount point of its own.
+        let _ = on("bind mount the jail root directory", try Sys.mount(path, path, c"", MS_BIND | MS_REC, 0))?
+        let _ = on("change into the jail root directory", try Sys.chdir(path))?
+    }
+    let _ = on("create old_root", try Sys.mkdir(c"old_root", 0x180))?
+    let number: i64 = if std.os.host_cpu() is .X86_64 { 155 } else { 41 }
+    let _ = on("pivot root", try Sys.pivot_root(number, c".", c"old_root"))?
+    let _ = on("change into the new root", try Sys.chdir(c"/"))?
+    let _ = on("unmount the old root", try Sys.umount2(c"old_root", MNT_DETACH))?
+    let _ = on("remove old_root", try Sys.rmdir(c"old_root"))?
+}
+
+/// Creates the folders and devices the monitor needs, for `user` alone.
+/// `userfault` is the minor number of `/dev/userfaultfd`, if the host has it.
+pub fn furnish(user: User, userfault: Option<u64>) needs { Sys, std.sys.Stdio } fails { Refused } {
+    for path in [c"/", c"/dev", c"/dev/net", c"/run"] {
+        // The folder may be there already.
+        let _ = try Sys.mkdir(path, FOLDER_MODE)
+        let _ = on("change permissions of a jail folder", try Sys.chmod(path, FOLDER_MODE))?
+        let _ = on("change the owner of a jail folder", try Sys.chown(path, user.uid, user.gid))?
+    }
+    make_device(c"/dev/net/tun", MISC_MAJOR, 200, user)?
+    make_device(c"/dev/kvm", MISC_MAJOR, 232, user)?
+    try { make_device(c"/dev/urandom", 1, 9, user)? } catch {
+        Refused { why } => std.sys.Stdio.eprintln("Warning! $why. MMDS version 2 will not be available to use.")
+    }
+    if userfault is .Some(minor) { make_device(c"/dev/userfaultfd", MISC_MAJOR, minor, user)? }
+}
+
+pub fn give(path: str, user: User) needs { Sys } fails { Refused } {
+    provide { std.mem.Arena } {
+        let at = std.ffi.CStr.from_str(path) ?? fail Refused { why: "$path can't be a path" }
+        let _ = on("change the owner of $path", try Sys.chown(at, user.uid, user.gid))?
+    }
+}
+
+priv fn make_device(path: std.ffi.CStr, major: u64, minor: u64, user: User) needs { Sys } fails { Refused } {
+    let name = path.to_str() ?? ""
+    let _ = on("create $name via mknod inside the jail", try Sys.mknod(path, DEVICE_MODE, device_number(major, minor)))?
+    let _ = on("change the owner of $name", try Sys.chown(path, user.uid, user.gid))?
+}
+
+/// Linux's `makedev`.
+pub fn device_number(major: u64, minor: u64) -> u64 {
+    minor & 0xff | (major & 0xfff) << 8 | (minor & ~0xff) << 12 | (major & ~0xfff) << 32
+}
+
+/// Detaches from the terminal and the parent. The second fork keeps the daemon
+/// from being a session leader, which could gain a terminal again.
+pub fn daemonize(null: std.os.BorrowedFd) needs { Sys } fails { Refused } {
+    if on("daemonize", try Sys.fork())? != 0 { Sys.exit(0) }
+    let _ = on("daemonize: setsid", try Sys.setsid())?
+    if on("daemonize", try Sys.fork())? != 0 { Sys.exit(0) }
+    for stream in 0i32..3 { let _ = on("redirect a standard stream", try Sys.dup2(null.raw_fd(), stream))? }
+}
+
+/// Forks a child that is process 1 of a new PID namespace. Returns 0 in the child
+/// and the child's PID, as seen from outside, in the parent.
+pub fn fork_pid_namespace() -> i32 needs { Sys } fails { Refused } {
+    // The exit of a session leader would send the child SIGHUP.
+    let leads = Sys.getsid(0) == Sys.getpid()
+    let _ = on("unshare into a new PID namespace", try Sys.unshare(CLONE_NEWPID))?
+    let child = on("clone into a new child process", try Sys.fork())?
+    if child == 0 && leads { let _ = on("call setsid", try Sys.setsid())? }
+    child
+}
+
+/// Becomes `user` running `path` with an empty environment. Returns only on failure.
+pub fn exec(path: str, args: [str], user: User) needs { Sys } fails { Refused } {
+    let _ = on("drop supplementary groups", try Sys.setgroups(0, 0))?
+    let _ = on("switch to gid ${user.gid}", try Sys.setgid(user.gid))?
+    let _ = on("switch to uid ${user.uid}", try Sys.setuid(user.uid))?
+    provide { std.mem.Arena } {
+        let program = std.ffi.CStr.from_str(path) ?? fail Refused { why: "$path can't be a path" }
+        let list: Vec<u64> = [program.as_ptr()]
+        for arg in args {
+            list.push((std.ffi.CStr.from_str(arg) ?? fail Refused { why: "an argument has a NUL byte" }).as_ptr())
+        }
+        list.push(0)
+        let _ = on("exec into $path", try Sys.execve(program, list, [0]))?
+    }
+}
+
+pub fn monotonic_us() -> u64 needs { Sys } { read_clock(CLOCK_MONOTONIC) }
+pub fn cpu_us() -> u64 needs { Sys } { read_clock(CLOCK_PROCESS_CPU) }
+
+priv fn read_clock(clock: i32) -> u64 needs { Sys } {
+    // `struct timespec`: seconds, nanoseconds.
+    let time: [u64; 2] = [0; 2]
+    let _ = Sys.clock_gettime(clock, mut time)
+    time[0] * 1_000_000 + time[1] / 1000
+}
+
+priv fn on<T>(step: str, move got: Result<T, std.os.Errno>) -> T fails { Refused } {
+    match move got {
+        .Ok(v) => v
+        .Err(e) => fail Refused { why: "Failed to $step: ${std.sys.io_of(e.code, "").kind}" }
+    }
+}
