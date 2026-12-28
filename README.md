@@ -28,19 +28,27 @@ The [architecture guide](docs/architecture.md#where-firecracker-fits) traces the
 
 ## Quickstart
 
-Boot Ubuntu 24.04 on an **x86-64 or arm64 Linux host**. You’ll need `curl`, `tar` and write access to `/dev/kvm`. If your system uses the `kvm` group, run `sudo usermod -aG kvm "$USER"` and log out and back in.
+Boot Ubuntu 24.04 on an **x86-64 or arm64 Linux host**. You’ll need `curl`, `tar`, `sha256sum` and write access to `/dev/kvm`. If your system uses the `kvm` group, run `sudo usermod -aG kvm "$USER"` and log out and back in.
 
-[Build BloodVM](#build-from-source) for your host first, then run these commands from the repository root. They use your local binary if available. The archive fallback requires a published v0.1.0 release.
+Choose a Linux build for your host. Both [stable releases](https://github.com/ashutoshpw/blood-vm/releases) and the [rolling nightly](https://github.com/ashutoshpw/blood-vm/releases/tag/nightly) include x86-64 and arm64 archives plus `SHA256SUMS`. Nightly builds follow successful pushes to `main` and may change between downloads. See the [release policy](docs/status.md#release-channels).
+
+The commands below prefer a [local build](#build-from-source) in the repository root. Otherwise they download the nightly archive and verify its checksum. Use a fresh directory for each run.
 
 The example downloads about 150 MB of public guest images from Firecracker’s test infrastructure. These are a Linux kernel and an Ubuntu root filesystem. BloodVM boots them with two vCPUs, 512 MiB of RAM and a read-only root disk.
 
 ```sh
-mkdir bloodvm-quickstart && cd bloodvm-quickstart
+mkdir bloodvm-quickstart && cd bloodvm-quickstart && (
+set -e
 arch=$(uname -m)
 if [ -x "../.build/bloodvm-$arch" ]; then
   cp "../.build/bloodvm-$arch" ./bloodvm
 else
-  curl -fsSL https://github.com/ashutoshpw/blood-vm/releases/download/v0.1.0/bloodvm-v0.1.0-$arch.tgz | tar xz --strip-components 1
+  base=https://github.com/ashutoshpw/blood-vm/releases/download/nightly
+  archive=bloodvm-nightly-$arch.tgz
+  curl -fsSLO "$base/$archive"
+  curl -fsSLO "$base/SHA256SUMS"
+  sha256sum --check --ignore-missing SHA256SUMS
+  tar xzf "$archive" --strip-components 1
 fi
 guest=https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261223-b7cee793f541-0/$arch
 curl -fsSL -o kernel $guest/vmlinux-6.1.188
@@ -53,6 +61,7 @@ cat > vm.json <<'EOF'
 }
 EOF
 ./bloodvm --no-api --config-file vm.json
+)
 ```
 
 The guest opens a root shell on the serial console. Run `reboot` in the guest to exit.

@@ -118,6 +118,23 @@ See [benchmarks](benchmarks.md) for arguments and test conditions.
 
 ### Automated coverage
 
-[CI](../.github/workflows/ci.yml) runs on pull requests and pushes to `main`. Linux x86-64 runs unit tests, terminal, KVM, network, seccomp, jailer, MMDS, snapshots and the packaged quickstart. Linux arm64 builds only. macOS builds and runs unit tests.
+[CI](../.github/workflows/ci.yml) runs on pull requests, pushes to `main` and stable version tags. Linux x86-64 runs unit tests, terminal, KVM, network, seccomp, jailer, MMDS, snapshots and the packaged quickstart. Linux arm64 builds only. macOS builds and runs unit tests.
 
 Run the arm64 guest suites manually. The standalone parity and huge-page suites also run outside the regular CI workflow.
+
+## Release channels
+
+[CI](../.github/workflows/ci.yml) builds each Linux archive once. The [publish job](../.github/workflows/release.yml) runs only after both Linux jobs and the macOS checks succeed. Pull requests cannot publish.
+
+| Push | GitHub release | Linux archive names |
+| --- | --- | --- |
+| `main` | Rolling `nightly` prerelease with the UTC publication date and short commit SHA in its title | `bloodvm-nightly-x86_64.tgz`, `bloodvm-nightly-aarch64.tgz` |
+| Stable tag such as `v1.2.3` | Separate release marked Latest | `bloodvm-v1.2.3-x86_64.tgz`, `bloodvm-v1.2.3-aarch64.tgz` |
+
+Both channels include `SHA256SUMS`. Each archive contains the monitor, jailer, seccomp compiler and licenses. Run `./bloodvm --version` to identify a build. A nightly version includes the first 12 characters of its commit SHA.
+
+Nightly publication is push-driven. A stale run skips publication when `main` has moved. The next successful build replaces the existing nightly assets and moves the `nightly` tag without changing the latest stable release. If a download overlaps an update, fetch the archive and checksum file again before extracting.
+
+For a stable release, push a new `vMAJOR.MINOR.PATCH` tag on the intended commit. The tag sets the version in the packaged monitor and jailer. Add `docs/releases/vMAJOR.MINOR.PATCH.md` before tagging for custom release notes. Otherwise GitHub generates them. Pre-release tags such as `v1.2.3-rc1` do not publish.
+
+Run `tests/releases.sh` to exercise publication decisions offline with a simulated GitHub CLI.
