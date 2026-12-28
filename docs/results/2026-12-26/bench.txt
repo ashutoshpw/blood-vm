@@ -1,0 +1,22 @@
+start bloodvm     min 761 median 808 p95 1445 us, 30 of 30 runs ok
+start firecracker min 730 median 838 p95 1397 us, 30 of 30 runs ok
+start bloodvm     min 1317 median 1535 p95 2140 us, 30 of 30 runs ok
+start firecracker min 1363 median 1712 p95 2140 us, 30 of 30 runs ok
+start bloodvm     min 1336 median 1577 p95 1991 us, 30 of 30 runs ok
+start firecracker min 1622 median 1929 p95 5253 us, 30 of 30 runs ok
+start bloodvm     min 1414 median 1936 p95 2921 us, 30 of 30 runs ok
+start firecracker min 1297 median 1499 p95 1812 us, 30 of 30 runs ok
+start bloodvm     min 1165 median 1374 p95 1884 us, 30 of 30 runs ok
+start firecracker min 1209 median 1363 p95 1725 us, 30 of 30 runs ok
+instance-start bloodvm min 615 median 752 p95 1039 us, 40 of 40 runs ok
+instance-start firecracker min 5459 median 16705 p95 21413 us, 40 of 40 runs ok
+launch-to-guest, no pause, bloodvm min 3645 median 3966 p95 10166 us, 30 of 30 runs ok
+launch-to-guest, no pause, firecracker min 3926 median 4150 p95 5360 us, 30 of 30 runs ok
+instance-start bloodvm min 557 median 1141 p95 2041 us, 40 of 40 runs ok
+instance-start firecracker min 6313 median 13936 p95 17052 us, 40 of 40 runs ok
+launch-to-guest, no pause, bloodvm min 3306 median 3763 p95 10975 us, 30 of 30 runs ok
+launch-to-guest, no pause, firecracker min 3603 median 4503 p95 7880 us, 30 of 30 runs ok
+instance-start bloodvm min 460 median 852 p95 1678 us, 40 of 40 runs ok
+instance-start firecracker min 12970 median 17967 p95 19457 us, 40 of 40 runs ok
+launch-to-guest, no pause, bloodvm min 3372 median 5760 p95 9862 us, 30 of 30 runs ok
+launch-to-guest, no pause, firecracker min 3762 median 4147 p95 6791 us, 30 of 30 runs ok

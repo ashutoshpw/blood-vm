@@ -1,0 +1,54 @@
+# How long a load with a list of 255 written pages in every 512 takes, in a guest of 512 MiB, with huge_pages None: tests/restore.c with such a list put in place of the recorded one.
+# Nested arm64 KVM, files on tmpfs, shared laptop. `old` is the build before resuming stopped waiting for the copying; it also copied listed pages that are holes.
+resume_vm true
+restore 512 MiB answer     old: min 418 median 509 p95 3716 us, 11 runs
+restore 512 MiB answer     old+list: min 22854 median 25235 p95 138855 us, 11 runs
+restore 512 MiB answer     bloodvm: min 595 median 682 p95 753 us, 11 runs
+restore 512 MiB answer     bloodvm+list: min 748 median 852 p95 1182 us, 11 runs
+restore 512 MiB letter p   old: min 17591 median 17990 p95 21441 us, 11 runs
+restore 512 MiB letter p   old+list: min 35943 median 38436 p95 151970 us, 11 runs
+restore 512 MiB letter p   bloodvm: min 18135 median 18267 p95 18768 us, 11 runs
+restore 512 MiB letter p   bloodvm+list: min 19047 median 19313 p95 42452 us, 11 runs
+restore 512 MiB private kB old: min 564 median 564 p95 568, 11 runs
+restore 512 MiB private kB old+list: min 261612 median 261612 p95 261616, 11 runs
+restore 512 MiB private kB bloodvm: min 564 median 564 p95 568, 11 runs
+restore 512 MiB private kB bloodvm+list: min 62640 median 62640 p95 62644, 11 runs
+resume_vm false, resumed at once
+restore 512 MiB answer     old: min 372 median 445 p95 697 us, 11 runs
+restore 512 MiB answer     old+list: min 839 median 935 p95 1095 us, 11 runs
+restore 512 MiB answer     bloodvm: min 553 median 647 p95 711 us, 11 runs
+restore 512 MiB answer     bloodvm+list: min 677 median 746 p95 1568 us, 11 runs
+restore 512 MiB letter p   old: min 17772 median 18262 p95 19670 us, 11 runs
+restore 512 MiB letter p   old+list: min 33755 median 34471 p95 54998 us, 11 runs
+restore 512 MiB letter p   bloodvm: min 17626 median 18465 p95 21621 us, 11 runs
+restore 512 MiB letter p   bloodvm+list: min 17262 median 17532 p95 45808 us, 11 runs
+restore 512 MiB private kB old: min 568 median 568 p95 572, 11 runs
+restore 512 MiB private kB old+list: min 261604 median 261604 p95 261604, 11 runs
+restore 512 MiB private kB bloodvm: min 568 median 568 p95 572, 11 runs
+restore 512 MiB private kB bloodvm+list: min 62632 median 62632 p95 62636, 11 runs
+resume_vm true
+restore 512 MiB answer     old: min 422 median 494 p95 580 us, 11 runs
+restore 512 MiB answer     old+list: min 23521 median 24035 p95 36930 us, 11 runs
+restore 512 MiB answer     bloodvm: min 606 median 678 p95 1039 us, 11 runs
+restore 512 MiB answer     bloodvm+list: min 742 median 834 p95 4076 us, 11 runs
+restore 512 MiB letter p   old: min 18226 median 18923 p95 20083 us, 11 runs
+restore 512 MiB letter p   old+list: min 36790 median 37330 p95 51129 us, 11 runs
+restore 512 MiB letter p   bloodvm: min 18410 median 18919 p95 25083 us, 11 runs
+restore 512 MiB letter p   bloodvm+list: min 19313 median 20919 p95 22936 us, 11 runs
+restore 512 MiB private kB old: min 564 median 564 p95 568, 11 runs
+restore 512 MiB private kB old+list: min 261604 median 261604 p95 261608, 11 runs
+restore 512 MiB private kB bloodvm: min 564 median 564 p95 568, 11 runs
+restore 512 MiB private kB bloodvm+list: min 62636 median 62636 p95 62636, 11 runs
+resume_vm false, resumed at once
+restore 512 MiB answer     old: min 373 median 442 p95 482 us, 11 runs
+restore 512 MiB answer     old+list: min 869 median 938 p95 5037 us, 11 runs
+restore 512 MiB answer     bloodvm: min 554 median 655 p95 768 us, 11 runs
+restore 512 MiB answer     bloodvm+list: min 627 median 727 p95 1057 us, 11 runs
+restore 512 MiB letter p   old: min 18034 median 18493 p95 19989 us, 11 runs
+restore 512 MiB letter p   old+list: min 34183 median 34951 p95 41672 us, 11 runs
+restore 512 MiB letter p   bloodvm: min 17950 median 18287 p95 18619 us, 11 runs
+restore 512 MiB letter p   bloodvm+list: min 17152 median 17440 p95 20237 us, 11 runs
+restore 512 MiB private kB old: min 568 median 568 p95 572, 11 runs
+restore 512 MiB private kB old+list: min 261600 median 261600 p95 263556, 11 runs
+restore 512 MiB private kB bloodvm: min 564 median 564 p95 564, 11 runs
+restore 512 MiB private kB bloodvm+list: min 62632 median 62632 p95 62636, 11 runs

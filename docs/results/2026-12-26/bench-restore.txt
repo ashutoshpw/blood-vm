@@ -1,0 +1,13 @@
+a bare loop
+restore 128 MiB bloodvm: min 583 median 1127 p95 2831 us, 30 runs
+restore 128 MiB firecracker: min 909 median 1533 p95 3761 us, 30 runs
+Linux with a shell
+restore 128 MiB bloodvm: min 14101 median 14572 p95 15113 us, 30 runs
+restore 128 MiB firecracker: min 14744 median 15181 p95 15734 us, 30 runs
+a bare loop
+restore 512 MiB bloodvm: min 517 median 1184 p95 2614 us, 30 runs
+restore 512 MiB firecracker: min 779 median 2087 p95 3770 us, 30 runs
+Linux with a shell
+restore 512 MiB bloodvm: min 14349 median 14554 p95 15458 us, 30 runs
+restore 512 MiB firecracker: min 14694 median 14864 p95 15516 us, 30 runs
+bloodvm: guest stopped (Stop.Shutdown) after 7359 ms
