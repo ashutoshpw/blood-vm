@@ -1,0 +1,150 @@
+/// The hypervisor, as the rest of the monitor sees it. `host.kvm` implements
+/// it on Linux and `host.hvf` on macOS.
+namespace host
+
+/// `op` failed with the backend's own `code`: an errno on Linux, an
+/// `hv_return_t` on macOS.
+@derive(Copy, Eq, Show)
+pub struct Error { pub op: Op, pub code: i64 }
+
+@derive(Copy, Eq, Show)
+pub enum Op { OpenHypervisor, CreateVm, MapMemory, CreateGic, CreateIrqChip, CreateCpu, SetCpuid, SetRegister, GetRegister, Run, Seccomp, UnhandledExit, Doorbell, Signal, RestoreState, UserFaults }
+
+/// One vCPU, used only by the thread that created it.
+pub struct Cpu {
+    pub index: u64
+    /// The backend's handle: a file descriptor or a framework ID.
+    pub id: u64
+    /// Where the backend describes the last exit.
+    pub page: u64
+    /// The device load that `complete_read` will finish.
+    pub load: Load = Load {}
+}
+
+@derive(Copy)
+pub struct Load { pub reg: u32 = 31, pub size: u8 = 0, pub signed: bool = false, pub wide: bool = false }
+
+/// A VM without memory or vCPUs, and the hypervisor it came from.
+@derive(Copy)
+pub struct Blank { pub kvm: i32, pub vm: i32 }
+
+/// What a new VM needs before its vCPUs exist.
+@derive(Copy)
+pub struct VmConfig {
+    pub blank: Option<Blank> = .None
+    pub ram: Memory
+    pub cpus: u64
+    /// Lets the guest run its own hypervisor. Only `host.hvf` supports it.
+    pub nested: bool = false
+    /// Makes pairs of vCPUs threads of one core. Only x86-64 guests can tell.
+    pub smt: bool = false
+    /// Records which pages the guest writes, for `take_dirty`.
+    pub track_dirty: bool = false
+}
+
+/// A created VM. Linux names it by descriptors; the framework has one VM per process.
+@derive(Copy)
+pub struct Vm {
+    pub fd: i32 = -1
+    pub kvm: i32 = -1
+    /// The interrupt controller, on arm64.
+    pub gic: i32 = -1
+    pub nested: bool = false
+    pub cpus: u64 = 1
+    pub smt: bool = false
+    pub page_size: u64 = 0
+    pub track_dirty: bool = false
+    /// Who made the host's processor, on x86-64.
+    pub vendor: Option<vmm.x86.Vendor> = .None
+    /// How many bytes KVM has for a vCPU's extended state, on x86-64. Zero on
+    /// kernels that always have 4096.
+    pub xsave_size: u64 = 0
+}
+
+/// Memory the guest reaches at `guest`. Linux knows each piece by its `id`.
+@derive(Copy)
+pub struct Slot {
+    pub id: u64
+    pub guest: u64
+    pub size: u64
+    pub host: u64
+    pub read_only: bool = false
+    /// Part of the VM's memory, so `take_dirty` covers it.
+    pub is_ram: bool = false
+}
+
+/// What another thread needs to interrupt a running vCPU.
+@derive(Copy)
+pub struct Kick { pub a: u64, pub b: u64 }
+
+pub shareable service Hypervisor {
+    /// Does early what `create_vm` can do without knowing the VM, if there is
+    /// such a thing.
+    fn create_blank() -> Option<Blank>
+    fn create_vm(config: VmConfig) -> Vm fails { Error, vmm.BadAddress }
+    fn create_cpu(vm: Vm, index: u64) -> Cpu fails { Error }
+    /// Ends a vCPU, on its own thread. It may still be kicked.
+    fn close_cpu(cpu: Cpu) -> ()
+    /// Frees what kicking the vCPU needed. Its thread must be gone.
+    fn forget(vm: Vm, who: Kick) -> ()
+    /// Ends a VM whose vCPUs are closed. Its memory may be unmapped afterwards.
+    fn close_vm(vm: Vm) -> ()
+    /// Completes the VM once every vCPU exists.
+    fn finish_vm(vm: Vm, cpus: u64) -> () fails { Error }
+    /// Points a vCPU at `entry` with `context` in its first argument register.
+    fn start(vm: Vm, cpu: Cpu, entry: u64, context: u64) -> () fails { Error }
+    fn run(mut cpu: Cpu) -> vmm.Exit fails { Error }
+    /// Called on the vCPU's own thread, once, before anyone kicks it.
+    fn kick_handle(cpu: Cpu) -> Kick
+    /// Makes `run` return `Kicked` soon, even if it hasn't been entered yet.
+    fn kick(who: Kick) -> ()
+    fn complete_read(cpu: Cpu, value: u64) -> () fails { Error }
+    fn raise(vm: Vm, line: u32) -> ()
+    /// Adds memory to a running VM.
+    fn map_slot(vm: Vm, slot: Slot) -> () fails { Error }
+    fn unmap_slot(vm: Vm, slot: Slot) -> () fails { Error }
+    /// Whether the hypervisor itself starts vCPUs the guest turns on. If not,
+    /// `run` returns `StartCpu`.
+    fn starts_cpus() -> bool
+    /// A new descriptor that turns readable whenever the guest stores 32 bits at
+    /// `at`, which no longer stops the vCPU. Only `host.kvm` supports it.
+    fn doorbell(vm: Vm, at: u64) -> i32 fails { Error }
+    /// Drops the guest's stores of the word `value` at `at`, and no others,
+    /// without stopping the vCPU. Only `host.kvm` supports it.
+    fn ignore(vm: Vm, at: u64, value: u32) -> () fails { Error }
+    /// Whether read-only memory may stand in for device registers: stores to
+    /// it must still come out of `run`.
+    fn shows_registers() -> bool
+
+    // Snapshots. No vCPU may be running. A saved state is opaque and only fits
+    // the same backend; a state that isn't one is refused.
+
+    /// Has the process listening on the Unix socket `handler` fill in the pages
+    /// of the still empty `ram` as they are touched. Only Linux can.
+    fn serve_faults(ram: Memory, handler: str) -> () fails { Error, vmm.BadAddress }
+    /// Tells a guest with a watchdog that this vCPU was held up. Its own thread
+    /// must ask.
+    fn note_pause(cpu: Cpu) -> ()
+    /// Saves a vCPU. Its own thread must ask.
+    fn save_cpu(vm: Vm, cpu: Cpu) -> vmm.snapshot.Cpu fails { Error }
+    /// Restores everything but guest time. Its own thread must ask.
+    fn restore_cpu(vm: Vm, cpu: Cpu, saved: [u8]) -> () fails { Error }
+    /// Makes guest time go on from where it was saved, `elapsed` ticks of
+    /// `host_clock` ago; with `catch_up`, from where it would be by now, which
+    /// only x86-64 can. Its own thread must ask, and vCPU 0's first.
+    fn restore_clock(vm: Vm, cpu: Cpu, saved: [u8], elapsed: u64, catch_up: bool) -> () fails { Error }
+    /// The host clock that `restore_clock` needs, or 0 if it needs none.
+    fn host_clock() -> u64
+    /// The interrupt controllers, and what else the VM has besides its vCPUs.
+    fn save_gic(vm: Vm, cpus: u64) -> Vec<u8> fails { Error }
+    /// On x86-64 the vCPUs must be restored already.
+    fn restore_gic(vm: Vm, cpus: u64, saved: [u8]) -> () fails { Error }
+    /// Takes the pages of memory region `slot` written since the last call, one
+    /// bit each. `.None` if the backend can't tell.
+    fn take_dirty(vm: Vm, slot: u64, pages: u64) -> Option<Vec<u64>> fails { Error }
+}
+
+pub layer vmm.Irq.Vm(vm: Vm, panel: Panel): vmm.Irq needs { Hypervisor, RamSys } {
+    fn raise(line: u32) -> () { Hypervisor.raise(vm, line) }
+    fn show(line: u32, at: u64, word: u32) -> () { panel.show(line, at, word) }
+}

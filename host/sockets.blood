@@ -1,0 +1,64 @@
+/// The control socket and the files the monitor writes for its user. Nothing
+/// here ever waits: a client or reader that stalls must not stall the VM.
+namespace host
+
+/// Listens on a new socket at `path`. It fails if anything is there already.
+pub fn open_socket(path: str) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let listener = std.os.unix_listen(path, 128)?
+    let set = try std.os.set_nonblocking(listener)
+    let fd = std.os.into_raw(move listener)
+    set?
+    fd
+}
+
+/// The next client waiting at `listener`, if any.
+pub fn accept(listener: i32) -> Option<i32> needs { std.os.Libc } {
+    let from = std.os.from_raw(listener)
+    let next = try std.os.accept_nonblocking(from)
+    let _ = std.os.into_raw(move from)
+    match move next { .Ok(fd) => .Some(std.os.into_raw(move fd)), .Err(_) => .None }
+}
+
+/// Opens a file or FIFO for output, creating a file that isn't there. Opening
+/// for reading too keeps a FIFO usable while no one reads it.
+pub fn open_output(path: str) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.into_raw(std.os.open(path, std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK, 0o666)?)
+}
+
+/// Makes reads and writes of `fd` fail when they would have to wait.
+pub fn dont_block(fd: i32) needs { PipeSys } fails { std.os.Errno } {
+    let flags = PipeSys.fcntl(fd, std.os.F_GETFL, 0)?
+    let _ = PipeSys.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)?
+}
+
+/// Writes all of `data`, or returns false if the reader has no room.
+pub fn write_all(fd: i32, data: [u8]) -> bool needs { PipeSys } {
+    let done: u64 = 0
+    while done < data.len() {
+        match try PipeSys.write(fd, data[done..data.len()]) {
+            .Ok(n) if n > 0 => { done += n.to_u64() }
+            .Err(e) if e.code == std.os.EINTR => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+/// A descriptor to wait for: until it has input, or until it takes output.
+@derive(Copy)
+pub struct Watch { pub fd: i32, pub writes: bool = false }
+
+/// Waits until something happens on one of `on` and returns on which. Negative
+/// descriptors are skipped; a negative `timeout_ms` waits forever. A signal
+/// ends the wait early.
+pub fn wait_any(on: [Watch], timeout_ms: i32) -> Vec<bool> needs { PipeSys } fails { std.os.Errno } {
+    // `struct pollfd`: descriptor, then the wanted and returned events.
+    // POLLIN is 1 and POLLOUT 4.
+    let entries: Vec<u64> = []
+    for w in on { entries.push((w.fd.to_i64() & 0xffff_ffff).to_u64() | (if w.writes { 4 } else { 1 }) << 32) }
+    let count = entries.len()
+    if (try PipeSys.poll(mut entries, count, timeout_ms)) is .Err(e) && e.code != std.os.EINTR { fail e }
+    let ready: Vec<bool> = []
+    for e in entries { ready.push(e >> 48 != 0) }
+    ready
+}

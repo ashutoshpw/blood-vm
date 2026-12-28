@@ -1,0 +1,17 @@
+/// Time and processor time.
+namespace host
+
+pub layer vmm.Clock.Monotonic: vmm.Clock { fn now() -> u64 { std.perf.now_ns() } }
+
+pub shareable extern service ClockSys {
+    fn clock_gettime(clock: i32, @ptr mut time: [i64]) -> i32 = "clock_gettime";
+}
+
+/// Nanoseconds all threads spent running so far.
+pub fn cpu_time_ns() -> u64 needs { ClockSys } {
+    // `CLOCK_PROCESS_CPUTIME_ID`, and `struct timespec`.
+    let clock: i32 = if std.os.target() is .Linux { 2 } else { 12 }
+    let time: [i64; 2] = [0; 2]
+    let _ = ClockSys.clock_gettime(clock, mut time)
+    time[0].to_u64() * 1_000_000_000 + time[1].to_u64()
+}

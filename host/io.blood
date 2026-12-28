@@ -1,0 +1,96 @@
+/// Host I/O for device models, straight to and from guest memory.
+namespace host
+
+pub shareable extern service IoSys {
+    fn preadv(fd: i32, @ptr iov: [u64], count: i32, offset: i64) -> i64 fails { std.os.Errno } = "preadv";
+    fn pwritev(fd: i32, @ptr iov: [u64], count: i32, offset: i64) -> i64 fails { std.os.Errno } = "pwritev";
+    fn pread_words(fd: i32, @ptr mut words: [u64], len: u64, offset: i64) -> i64 fails { std.os.Errno } = "pread";
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
+    fn ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate";
+    fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync";
+    /// Only Linux has these three.
+    fn fallocate(fd: i32, mode: i32, offset: i64, size: i64) -> i32 fails { std.os.Errno } = "fallocate";
+    fn sync_file_range(fd: i32, offset: i64, size: i64, flags: u32) -> i32 fails { std.os.Errno } = "sync_file_range";
+    fn sysinfo(@ptr mut info: [u64]) -> i32 fails { std.os.Errno } = "sysinfo";
+    fn getentropy(at: u64, len: u64) -> i32 fails { std.os.Errno } = "getentropy";
+}
+
+/// The most buffers one vectored call takes, on Linux and macOS alike.
+const IOV_MAX: u64 = 1024
+/// The most bytes one `getentropy` call gives.
+const ENTROPY_MAX: u64 = 256
+
+/// Disk images as open file descriptors; a `DiskId` is the descriptor.
+pub layer vmm.Disk.Files(m: Memory): vmm.Disk needs { IoSys, RamSys } {
+    fn read(disk: vmm.DiskId, offset: u64, into: [vmm.virtio.Segment]) -> () fails { vmm.DiskError } {
+        move_all(m, disk.id.to_i32(), offset, into, false)?
+    }
+    fn write(disk: vmm.DiskId, offset: u64, from: [vmm.virtio.Segment]) -> () fails { vmm.DiskError } {
+        move_all(m, disk.id.to_i32(), offset, from, true)?
+    }
+    fn flush(disk: vmm.DiskId) -> () fails { vmm.DiskError } {
+        if (try IoSys.fsync(disk.id.to_i32())) is .Err(_) { fail vmm.DiskError.Failed }
+    }
+}
+
+pub layer vmm.Random.Host(m: Memory): vmm.Random needs { IoSys, RamSys } {
+    fn fill(into: [vmm.virtio.Segment]) -> () fails { vmm.BadAddress, vmm.NoRandom } {
+        for s in into {
+            let at = m.host(s.at, s.len.to_u64())?
+            let left = s.len.to_u64()
+            while left > 0 {
+                let n = std.num.min(left, ENTROPY_MAX)
+                if (try IoSys.getentropy(at, n)) is .Err(_) { fail vmm.NoRandom {} }
+                at += n
+                left -= n
+            }
+        }
+    }
+}
+
+/// Moves every byte of `segments`, resuming after short transfers.
+priv fn move_all(m: Memory, fd: i32, offset: u64, segments: [vmm.virtio.Segment], out: bool) needs { IoSys, RamSys } fails { vmm.DiskError } {
+    let total = vmm.virtio.total(segments)
+    let done: u64 = 0
+    while done < total {
+        let iov = vectors(m, vmm.virtio.cut(segments, done, total - done))?
+        let count = std.num.min(iov.len() / 2, IOV_MAX).to_i32()
+        let at = (offset + done).to_i64()
+        let moved = if out { try IoSys.pwritev(fd, iov, count, at) } else { try IoSys.preadv(fd, iov, count, at) }
+        match moved {
+            .Ok(n) if n > 0 => { done += n.to_u64() }
+            .Err(e) if e.code == std.os.EINTR => {}
+            // End of file: the image shrank under the guest.
+            _ => fail vmm.DiskError.Failed
+        }
+    }
+}
+
+/// `struct iovec` entries for `segments`: address, length, address, length...
+/// Neighbours in memory share an entry, since the kernel checks each one.
+priv fn vectors(m: Memory, segments: [vmm.virtio.Segment]) -> Vec<u64> needs { RamSys } fails { vmm.DiskError } {
+    let out: Vec<u64> = []
+    for s in segments {
+        match try m.host(s.at, s.len.to_u64()) {
+            .Ok(at) => {
+                let n = out.len()
+                if n != 0 && out[n - 2] + out[n - 1] == at { out[n - 1] += s.len.to_u64() } else {
+                    out.push(at)
+                    out.push(s.len.to_u64())
+                }
+            }
+            .Err(bad) => fail vmm.DiskError.Address { bad }
+        }
+    }
+    out
+}
+
+/// The serial number the guest sees on a disk: its device, special device and
+/// inode numbers run together, as kvmtool and Firecracker do. Empty if the host
+/// won't say.
+pub fn disk_serial(file: std.os.Fd) -> str needs { std.os.Libc } {
+    try {
+        let s = file.fstat()?
+        "${std.sys.stat_dev(s)}${std.sys.stat_rdev(s)}${std.sys.stat_ino(s)}"
+    } catch { std.os.Errno { .. } => "" }
+}

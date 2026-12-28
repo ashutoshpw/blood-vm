@@ -1,0 +1,85 @@
+/// Installs the filters `vmm.seccomp` compiles. Linux only: elsewhere a filter
+/// does nothing.
+namespace host.seccomp
+
+pub shareable extern service SeccompSys {
+    fn prctl(option: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl";
+    /// `prctl` whose second argument is a structure, given as 64-bit words.
+    fn prctl_in(option: i32, ...a: u64, @ptr b: [u64]) -> i32 fails { std.os.Errno } = "prctl";
+    fn sigaction(signal: i32, @ptr action: [u64], old: u64) -> i32 fails { std.os.Errno } = "sigaction";
+    @c_symbol("host_on_bad_call") fn bad_call_handler() -> std.ffi.CFn<fn(i32, u64, u64) -> ()>;
+}
+
+/// SIGSYS on Linux.
+const BAD_CALL_SIGNAL: i32 = 31
+const SA_SIGINFO: u64 = 4
+/// Offset of `si_syscall` in Linux's `siginfo_t`.
+const INFO_SYSCALL: u64 = 24
+/// Firecracker's exit code for a forbidden system call.
+const EXIT_BAD_CALL: i32 = 148
+
+const MAP_PRIVATE_ANONYMOUS: i32 = 0x22
+const PR_SET_SECCOMP: i32 = 22
+const PR_SET_NO_NEW_PRIVS: i32 = 38
+const SECCOMP_MODE_FILTER: u64 = 2
+
+/// A compiled program that stays in memory as long as the process, so threads
+/// can share it. An empty one stands for no filtering.
+@derive(Copy)
+pub struct Filter { priv at: u64 = 0, priv len: u64 = 0 }
+
+/// One filter per kind of thread.
+@derive(Copy)
+pub struct Filters { pub vmm: Filter = Filter {}, pub vcpu: Filter = Filter {} }
+
+/// Loads `programs` and prepares the process to report a forbidden call before
+/// it dies of one.
+pub fn Filters.load(programs: vmm.seccomp.Programs) -> Filters needs { SeccompSys, host.RamSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { return Filters {} }
+    // `struct sigaction`: handler, 128 bytes of mask, flags, restorer.
+    let action: [u64; 19] = [0; 19]
+    action[0] = SeccompSys.bad_call_handler().raw()
+    action[17] = SA_SIGINFO
+    let _ = SeccompSys.sigaction(BAD_CALL_SIGNAL, action, 0)?
+    Filters { vmm: Filter.load(programs.vmm)?, vcpu: Filter.load(programs.vcpu)? }
+}
+
+priv fn Filter.load(program: [u64]) -> Filter needs { host.RamSys } fails { std.os.Errno } {
+    if program.len() == 0 { return Filter {} }
+    let at = host.RamSys.mmap(0, program.len() * 8, host.PROT_READ | host.PROT_WRITE, MAP_PRIVATE_ANONYMOUS, -1, 0)?.to_u64()
+    let code = std.bytes.Bytes.zeroed(program.len() * 8)
+    for i in 0..program.len() { code.put_u64_le(i * 8, program[i]) }
+    let _ = host.RamSys.copy_in(at, code.view_of())
+    Filter { at, len: program.len() }
+}
+
+/// Holds the calling thread to `f` for good, and gives up gaining privileges.
+pub fn Filter.install(f: Filter) needs { SeccompSys } fails { std.os.Errno } {
+    if f.len == 0 { return }
+    if std.os.target() is .Linux {
+        let _ = SeccompSys.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)?
+        // `struct sock_fprog`: a 16-bit length, then the address of the program.
+        let _ = SeccompSys.prctl_in(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, [f.len, f.at])?
+    }
+}
+
+/// Says which call was forbidden and ends the process. It may only use calls
+/// every filter allows.
+@c_fn("host_on_bad_call", signal_safe: true)
+fn on_bad_call(_signal: i32, info: u64, _context: u64) needs { host.PipeSys, host.RamSys } {
+    let raw: [u8; 4] = [0; 4]
+    host.RamSys.copy_out(info + INFO_SYSCALL, mut raw)
+    let number = std.bytes.load_u32_le(raw, 0)
+    let digits: [u8; 10] = [0; 10]
+    let from: u64 = 10
+    loop {
+        from -= 1
+        digits[from] = (number % 10).to_u8() + '0'
+        number /= 10
+        if number == 0 { break }
+    }
+    let _ = try host.PipeSys.write(2, b"bloodvm: stopped by forbidden system call ")
+    let _ = try host.PipeSys.write(2, digits[from..])
+    let _ = try host.PipeSys.write(2, b"\n")
+    host.PipeSys.exit(EXIT_BAD_CALL)
+}

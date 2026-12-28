@@ -1,0 +1,293 @@
+/// Guest memory mapped into this process.
+namespace host
+
+pub const PROT_READ: i32 = 1
+pub const PROT_WRITE: i32 = 2
+const MAP_PRIVATE: i32 = 0x02
+const MAP_FIXED: i32 = 0x10
+
+/// Bulk copies reuse libc: with Blood's slice ABI, `memcpy(dst, src[])` and
+/// `bcopy(src, dst[])` have exactly C's argument order.
+pub shareable extern service RamSys {
+    fn mmap(at: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> i64 fails { std.os.Errno } = "mmap";
+    fn munmap(at: u64, len: u64) -> i32 fails { std.os.Errno } = "munmap";
+    fn pread(fd: i32, at: u64, len: u64, off: i64) -> i64 fails { std.os.Errno } = "pread";
+    fn madvise(at: u64, len: u64, advice: i32) -> i32 fails { std.os.Errno } = "madvise";
+    /// See `clean.c`.
+    fn clean(at: u64) = "host_clean";
+    fn mincore(at: u64, len: u64, @ptr mut pages: [u8]) -> i32 fails { std.os.Errno } = "mincore";
+    fn getpagesize() -> i32 = "getpagesize";
+    fn fill(at: u64, byte: i32, len: u64) -> u64 = "memset";
+    fn copy_in(dst: u64, src: [u8]) -> u64 = "memcpy";
+    fn copy_out(src: u64, mut dst: [u8]) = "bcopy";
+    fn load16(at: u64) -> u16 = "host_load16";
+    fn load32(at: u64) -> u32 = "host_load32";
+    fn load64(at: u64) -> u64 = "host_load64";
+    fn store16(at: u64, value: u16) = "host_store16";
+    fn store32(at: u64, value: u32) = "host_store32";
+    fn store64(at: u64, value: u64) = "host_store64";
+    /// Whether `len` bytes, a multiple of 64, are all zero.
+    fn is_zero(at: u64, len: u64) -> bool = "host_is_zero";
+    /// The address of `words`, for kernel structures that point at others. The
+    /// caller keeps `words` alive with `defer keep(words)`.
+    fn address(@ptr words: [u64]) -> u64 = "host_identity";
+    fn address_of(@ptr bytes: [u8]) -> u64 = "host_identity";
+    @c_symbol("host_load16") priv fn at_load16() -> std.ffi.CFn<fn(u64) -> u16>;
+    @c_symbol("host_load32") priv fn at_load32() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("host_load64") priv fn at_load64() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("host_store16") priv fn at_store16() -> std.ffi.CFn<fn(u64, u16) -> ()>;
+    @c_symbol("host_store32") priv fn at_store32() -> std.ffi.CFn<fn(u64, u32) -> ()>;
+    @c_symbol("host_store64") priv fn at_store64() -> std.ffi.CFn<fn(u64, u64) -> ()>;
+    @c_symbol("host_is_zero") priv fn at_is_zero() -> std.ffi.CFn<fn(u64, u64) -> bool>;
+    @c_symbol("host_identity") priv fn at_identity() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+// Naturally aligned loads and stores up to 64 bits are single-copy atomic on
+// arm64 and x86-64. The fences give loads acquire and stores release order,
+// which is what virtio rings need.
+
+@c_fn("host_load16")
+fn c_load16(at: u64) -> u16 {
+    provide { std.Unsafe } { let v = std.ffi.Ptr.from_raw<u16>(at).read(); std.sync.fence(.Acquire); v }
+}
+@c_fn("host_load32")
+fn c_load32(at: u64) -> u32 {
+    provide { std.Unsafe } { let v = std.ffi.Ptr.from_raw<u32>(at).read(); std.sync.fence(.Acquire); v }
+}
+@c_fn("host_load64")
+fn c_load64(at: u64) -> u64 {
+    provide { std.Unsafe } { let v = std.ffi.Ptr.from_raw<u64>(at).read(); std.sync.fence(.Acquire); v }
+}
+@c_fn("host_store16")
+fn c_store16(at: u64, value: u16) {
+    provide { std.Unsafe } { std.sync.fence(.Release); std.ffi.MutPtr.from_raw<u16>(at).write(value) }
+}
+@c_fn("host_store32")
+fn c_store32(at: u64, value: u32) {
+    provide { std.Unsafe } { std.sync.fence(.Release); std.ffi.MutPtr.from_raw<u32>(at).write(value) }
+}
+
+@c_fn("host_store64")
+fn c_store64(at: u64, value: u64) {
+    provide { std.Unsafe } { std.sync.fence(.Release); std.ffi.MutPtr.from_raw<u64>(at).write(value) }
+}
+
+/// Most memory shows at its start that it isn't zero, so this leaves early.
+@c_fn("host_is_zero")
+fn c_is_zero(at: u64, len: u64) -> bool {
+    provide { std.Unsafe } {
+        let done: u64 = 0
+        while done < len {
+            let some: u64 = 0
+            for i in 0..8 { some |= std.ffi.Ptr.from_raw<u64>(at + done + i * 8).read() }
+            if some != 0 { return false }
+            done += 64
+        }
+        true
+    }
+}
+
+@c_fn("host_identity")
+fn c_identity(at: u64) -> u64 { at }
+
+/// Blood 0.0.23 leaves a `@c_fn` out of an executable unless something takes
+/// its address, even when an `extern service` calls it. This takes them all.
+priv fn link_helpers() -> bool needs { RamSys } {
+    RamSys.at_load16().is_null()
+        || RamSys.at_load32().is_null()
+        || RamSys.at_load64().is_null()
+        || RamSys.at_store16().is_null()
+        || RamSys.at_store32().is_null()
+        || RamSys.at_store64().is_null()
+        || RamSys.at_is_zero().is_null()
+        || RamSys.at_identity().is_null()
+}
+
+/// One contiguous range of guest memory: `size` bytes at guest address `guest`.
+@derive(Copy)
+pub struct Region {
+    pub guest: u64
+    pub size: u64
+    priv base: u64
+    /// Hotpluggable memory comes in slots this large; zero means all of it is there.
+    priv slot: u64 = 0
+    /// Where one 16-bit word per slot says whether it is there.
+    priv attached: u64 = 0
+    /// The size of its pages, or zero for the host's usual ones.
+    priv page: u64 = 0
+    /// Where this process notes which pages it touched, one byte each, or zero.
+    priv notes: u64 = 0
+    /// It came from a snapshot, so a page that isn't in memory may still hold something.
+    priv restored: bool = false
+    /// The snapshot file behind it, open for as long as the VM lives, or -1.
+    priv file: i32 = -1
+}
+
+const HUGE_PAGE: u64 = 2 << 20
+
+/// Maps `size` bytes of zeroed memory for guest address `guest`. Pages cost
+/// nothing until the guest touches them.
+pub fn Region.map(guest: u64, size: u64) -> Region needs { RamSys } fails { std.os.Errno } {
+    assert !link_helpers()
+    // A huge page serves the guest only if it starts at a multiple of its size
+    // on both sides, so this maps more and cuts off the ends.
+    let spare = if size >= HUGE_PAGE { HUGE_PAGE } else { 0 }
+    let start = RamSys.mmap(0, size + spare, PROT_READ | PROT_WRITE, MAP_PRIVATE | anonymous(), -1, 0)?.to_u64()
+    if spare == 0 { return Region { guest, size, base: start } }
+    let base = (start + spare - 1) & ~(spare - 1)
+    if base != start { let _ = try RamSys.munmap(start, base - start) }
+    let end = base + ((size + page_size() - 1) & ~(page_size() - 1))
+    if start + size + spare > end { let _ = try RamSys.munmap(end, start + size + spare - end) }
+    Region { guest, size, base }
+}
+
+/// What makes `mmap` give memory without a file, and promise none of it.
+priv fn anonymous() -> i32 { if std.os.target() is .MacOs { 0x1000 } else { 0x20 | 0x4000 } }
+
+const MADV_HUGEPAGE: i32 = 14
+const MADV_NOHUGEPAGE: i32 = 15
+/// `MAP_HUGETLB | MAP_HUGE_2MB`.
+const MAP_HUGE_2MB: i32 = 0x5404_0000
+
+/// Maps guest memory in pages of the kind `pages`, which only Linux has. If the
+/// host has too few 2 MiB pages this fails with `ENOMEM`, or, with `later`, the
+/// guest fails when it runs out of them.
+pub fn Region.map_pages(guest: u64, size: u64, pages: vmm.config.HugePages, later: bool) -> Region needs { RamSys } fails { std.os.Errno } {
+    match pages {
+        .None => Region.map(guest, size)?
+        .Huge2M => {
+            let no_reserve: i32 = if later { 0x4000 } else { 0 }
+            let base = RamSys.mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | 0x20 | MAP_HUGE_2MB | no_reserve, -1, 0)?
+            Region { guest, size, base: base.to_u64(), page: HUGE_PAGE }
+        }
+        .Transparent => {
+            let r = Region.map(guest, size)?
+            // Without them the guest is slower, but works.
+            let _ = try RamSys.madvise(r.base, size, MADV_HUGEPAGE)
+            r
+        }
+    }
+}
+
+/// The same memory, with a note kept of each page this process touches. The
+/// hypervisor's log has only what the guest itself writes.
+pub fn Region.noting(r: Region) -> Region needs { RamSys } fails { std.os.Errno } {
+    Region { notes: Region.map(0, r.size / page_size() + 1)?.base, ..r }
+}
+
+pub fn page_size() -> u64 needs { RamSys } { RamSys.getpagesize().to_u64() }
+
+/// Notes that this process touches `len` bytes at guest address `at`, which
+/// must be in `r`.
+fn Region.note(r: Region, at: u64, len: u64) needs { RamSys } {
+    if r.notes == 0 || len == 0 { return }
+    let page = page_size()
+    let first = (at - r.guest) / page
+    let last = (at - r.guest + len - 1) / page
+    let _ = RamSys.fill(r.notes + first, 1, last - first + 1)
+}
+
+/// Gives the memory back. The guest must be gone.
+pub fn Region.unmap(r: Region) needs { RamSys } {
+    if r.size == 0 { return }
+    let _ = try RamSys.munmap(r.base, r.size)
+    if r.notes != 0 { let _ = try RamSys.munmap(r.notes, r.size / page_size() + 1) }
+    if r.slot != 0 { let _ = try RamSys.munmap(r.attached, r.size / r.slot * 2) }
+}
+
+pub fn Memory.unmap(m: Memory) needs { RamSys } { for r in m.regions { r.unmap() } }
+
+/// Where `len` bytes at guest address `at` live in this process.
+pub fn Region.host(r: Region, at: u64, len: u64) -> u64 fails { vmm.BadAddress } {
+    if at < r.guest || len > r.size || at - r.guest > r.size - len { fail vmm.BadAddress { at, len } }
+    r.base + (at - r.guest)
+}
+
+/// Reads the first `len` bytes of the file open as `fd` into guest memory at
+/// `at`. Mapping the file instead looks cheaper but made guests boot eight times
+/// slower on nested KVM, and truncating the file would have killed the VM.
+pub fn Region.fill(r: Region, at: u64, fd: i32, len: u64) needs { RamSys } fails { vmm.BadAddress, std.os.Errno } {
+    let to = r.host(at, len)?
+    r.note(at, len)
+    let done: u64 = 0
+    while done < len {
+        match try RamSys.pread(fd, to + done, len - done, done.to_i64()) {
+            .Ok(n) if n > 0 => { done += n.to_u64() }
+            // The file shrank since its size was read.
+            .Ok(_) => fail std.os.Errno { code: std.os.EIO }
+            .Err(e) => if e.code != std.os.EINTR { fail e }
+        }
+    }
+}
+
+/// All memory a device may reach: up to `MAX_REGIONS` ranges, unused ones empty.
+@derive(Copy)
+pub struct Memory { pub regions: [Region; 4] }
+
+pub const MAX_REGIONS: u64 = 4
+
+/// The same memory, filled from a snapshot: from the file open as `file`, or by a
+/// page fault handler if that is -1.
+pub fn Memory.restored(m: Memory, file: i32) -> Memory {
+    let out = m
+    for i in 0..MAX_REGIONS {
+        out.regions[i].restored = true
+        out.regions[i].file = file
+    }
+    out
+}
+
+pub fn Memory.empty() -> Memory {
+    let none = Region { guest: 0, size: 0, base: 0 }
+    Memory { regions: [none, none, none, none] }
+}
+
+pub fn Memory.new(first: Region) -> Memory { Memory.empty().with(first) }
+
+/// The same memory and `more`. At most `MAX_REGIONS` fit.
+pub fn Memory.with(m: Memory, more: Region) -> Memory {
+    let out = m
+    for i in 0..MAX_REGIONS {
+        if out.regions[i].size == 0 {
+            out.regions[i] = more
+            return out
+        }
+    }
+    assert false
+    out
+}
+
+/// Where `len` bytes at guest address `at` live in this process. They must lie
+/// in one region. The caller may write them: they count as dirty from now on.
+pub fn Memory.host(m: Memory, at: u64, len: u64) -> u64 needs { RamSys } fails { vmm.BadAddress } {
+    for r in m.regions {
+        if at >= r.guest && len <= r.size && at - r.guest <= r.size - len && r.size != 0 && r.is_attached(at, len) {
+            r.note(at, len)
+            return r.base + (at - r.guest)
+        }
+    }
+    fail vmm.BadAddress { at, len }
+}
+
+/// `vmm.Ram` over a VM's memory. Alignment is checked with the bounds, because
+/// a misaligned access would lose atomicity.
+pub layer vmm.Ram.Mapped(m: Memory): vmm.Ram needs { RamSys } {
+    fn load16(at: u64) -> u16 fails { vmm.BadAddress } { RamSys.load16(aligned(m, at, 2)?) }
+    fn load32(at: u64) -> u32 fails { vmm.BadAddress } { RamSys.load32(aligned(m, at, 4)?) }
+    fn load64(at: u64) -> u64 fails { vmm.BadAddress } { RamSys.load64(aligned(m, at, 8)?) }
+    fn store16(at: u64, value: u16) -> () fails { vmm.BadAddress } { RamSys.store16(aligned(m, at, 2)?, value) }
+    fn store32(at: u64, value: u32) -> () fails { vmm.BadAddress } { RamSys.store32(aligned(m, at, 4)?, value) }
+    fn read(at: u64, mut out: [u8]) -> () fails { vmm.BadAddress } {
+        let from = m.host(at, out.len())?
+        RamSys.copy_out(from, mut out)
+    }
+    fn write(at: u64, data: [u8]) -> () fails { vmm.BadAddress } {
+        let to = m.host(at, data.len())?
+        let _ = RamSys.copy_in(to, data)
+    }
+}
+
+priv fn aligned(m: Memory, at: u64, len: u64) -> u64 needs { RamSys } fails { vmm.BadAddress } {
+    if at % len != 0 { fail vmm.BadAddress { at, len } }
+    m.host(at, len)?
+}

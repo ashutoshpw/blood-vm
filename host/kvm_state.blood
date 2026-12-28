@@ -1,0 +1,207 @@
+/// Saving and restoring a VM on KVM, arm64.
+namespace host.kvm
+
+const KVM_GET_DIRTY_LOG: u64 = 0x4010_ae42
+const KVM_GET_MP_STATE: u64 = 0x8004_ae98
+const KVM_SET_MP_STATE: u64 = 0x4004_ae99
+const KVM_GET_VCPU_EVENTS: u64 = 0x8040_ae9f
+const KVM_SET_VCPU_EVENTS: u64 = 0x4040_aea0
+const KVM_GET_ONE_REG: u64 = 0x4010_aeab
+const KVM_GET_REG_LIST: u64 = 0xc008_aeb0
+const KVM_GET_DEVICE_ATTR: u64 = 0x4018_aee2
+
+/// Far more registers than any arm64 vCPU has.
+const MAX_REGS: u64 = 4096
+/// KVM swapped the encodings of the virtual counter and its compare value; this
+/// is the counter.
+const REG_VIRTUAL_COUNTER: u64 = 0x6030_0000_0013_df1a
+const REG_PHYSICAL_COUNTER: u64 = 0x6030_0000_0013_df01
+
+const VGIC_DIST: u64 = 1
+const VGIC_REDIST: u64 = 5
+const VGIC_ICC: u64 = 6
+
+/// Distributor registers: offset of the first one for a shared interrupt, and
+/// how many bytes cover interrupts 32 to 127. `CTLR` comes first, as KVM asks.
+const DIST_REGS: [(u64, u64); 8] = [
+    (0x0000, 4), // CTLR
+    (0x0084, 12), // IGROUPR
+    (0x6100, 768), // IROUTER
+    (0x0c08, 24), // ICFGR
+    (0x0104, 12), // ISENABLER
+    (0x0204, 12), // ISPENDR
+    (0x0304, 12), // ISACTIVER
+    (0x0420, 96), // IPRIORITYR
+]
+
+const REDIST_REGS: [(u64, u64); 8] = [
+    (0x0_0014, 4), // WAKER
+    (0x0_0000, 4), // CTLR
+    (0x1_0080, 4), // IGROUPR0
+    (0x1_0c00, 8), // ICFGR0, ICFGR1
+    (0x1_0100, 4), // ISENABLER0
+    (0x1_0200, 4), // ISPENDR0
+    (0x1_0300, 4), // ISACTIVER0
+    (0x1_0400, 32), // IPRIORITYR
+]
+
+/// SRE, CTLR, IGRPEN0, IGRPEN1, PMR, BPR0, BPR1. `CTLR` tells how many active
+/// priority registers follow.
+const ICC_REGS: [u64; 7] = [0xc665, 0xc664, 0xc666, 0xc667, 0xc230, 0xc643, 0xc663]
+const ICC_CTLR: u64 = 0xc664
+const ICC_AP0R0: u64 = 0xc644
+const ICC_AP1R0: u64 = 0xc648
+
+priv fn save_cpu(cpu: host.Cpu) -> vmm.snapshot.Cpu needs { KvmSys, host.RamSys } fails { host.Error } {
+    let fd = cpu.id.to_i32()
+    let mp: [u64; 1] = [0]
+    let _ = on(.GetRegister, try KvmSys.ioctl_out(fd, KVM_GET_MP_STATE, mut mp))?
+    let events: [u64; 8] = [0; 8]
+    let _ = on(.GetRegister, try KvmSys.ioctl_out(fd, KVM_GET_VCPU_EVENTS, mut events))?
+    let clock = std.bytes.Writer.new()
+    let w = std.bytes.Writer.new()
+    w.push_u64_le(mp[0])
+    for e in events { w.push_u64_le(e) }
+    for id in register_list(fd)? {
+        if id == REG_VIRTUAL_COUNTER || id == REG_PHYSICAL_COUNTER {
+            save_register(fd, id, mut clock)?
+        } else {
+            save_register(fd, id, mut w)?
+        }
+    }
+    vmm.snapshot.Cpu { clock: clock.into_vec(), registers: w.into_vec() }
+}
+
+priv fn restore_cpu(cpu: host.Cpu, saved: [u8]) needs { KvmSys, host.RamSys } fails { host.Error } {
+    let fd = cpu.id.to_i32()
+    let r = std.bytes.Reader.new(saved)
+    let mp = word(mut r)?
+    let events: Vec<u64> = []
+    for _ in 0..8 { events.push(word(mut r)?) }
+    restore_registers(fd, mut r)?
+    let _ = on(.SetRegister, try KvmSys.ioctl_in(fd, KVM_SET_VCPU_EVENTS, events))?
+    let _ = on(.SetRegister, try KvmSys.ioctl_in(fd, KVM_SET_MP_STATE, [mp]))?
+}
+
+/// Appends register `id` and its value.
+priv fn save_register(fd: i32, id: u64, mut w: std.bytes.Writer) needs { KvmSys, host.RamSys } fails { host.Error } {
+    let value: [u64; 32] = [0; 32]
+    defer keep(value)
+    let at = host.RamSys.address(value)
+    let _ = on(.GetRegister, try KvmSys.ioctl_in(fd, KVM_GET_ONE_REG, [id, at]))?
+    w.push_u64_le(id)
+    // Read back through the address, as the compiler doesn't see KVM write.
+    for i in 0..register_words(id)? { w.push_u64_le(host.RamSys.load64(at + i * 8)) }
+}
+
+priv fn restore_registers(fd: i32, mut r: std.bytes.Reader) needs { KvmSys, host.RamSys } fails { host.Error } {
+    while !r.is_empty() {
+        let id = word(mut r)?
+        let value: Vec<u64> = []
+        for _ in 0..register_words(id)? { value.push(word(mut r)?) }
+        defer keep(value)
+        let _ = on(.SetRegister, try KvmSys.ioctl_in(fd, KVM_SET_ONE_REG, [id, host.RamSys.address(value)]))?
+    }
+}
+
+/// KVM keeps one counter offset per VM, so one vCPU restores it for all.
+priv fn restore_clock(cpu: host.Cpu, saved: [u8]) needs { KvmSys, host.RamSys } fails { host.Error } {
+    if cpu.index != 0 { return }
+    let r = std.bytes.Reader.new(saved)
+    restore_registers(cpu.id.to_i32(), mut r)?
+}
+
+/// The IDs of every register that makes up a vCPU's state.
+priv fn register_list(fd: i32) -> Vec<u64> needs { KvmSys } fails { host.Error } {
+    // `struct kvm_reg_list`: the count, then the IDs. KVM rejects a count that
+    // is too small, but tells the right one.
+    let list: Vec<u64> = [0]
+    let _ = try KvmSys.ioctl_out(fd, KVM_GET_REG_LIST, mut list)
+    let count = list[0]
+    if count > MAX_REGS { fail bad_state() }
+    for _ in 0..count { list.push(0) }
+    let _ = on(.GetRegister, try KvmSys.ioctl_out(fd, KVM_GET_REG_LIST, mut list))?
+    list[1..count + 1].to_vec()
+}
+
+/// How many 64-bit words hold the value of register `id`.
+priv fn register_words(id: u64) -> u64 fails { host.Error } {
+    let shift = id >> 52 & 0xf
+    // The widest register there is, an SVE vector, has 2048 bits.
+    if shift > 8 { fail bad_state() }
+    std.num.max(1u64 << shift, 8) / 8
+}
+
+/// Distributor, then each vCPU's redistributor and CPU interface.
+priv fn save_gic(vm: host.Vm, cpus: u64) -> Vec<u8> needs { KvmSys, host.RamSys } fails { host.Error } {
+    let w = std.bytes.Writer.new()
+    for (first, size) in DIST_REGS {
+        for i in 0..size / 4 { w.push_u32_le((read_gic(vm, VGIC_DIST, first + i * 4)? & 0xffff_ffff).to_u32()) }
+    }
+    for cpu in 0..cpus {
+        for (first, size) in REDIST_REGS {
+            for i in 0..size / 4 { w.push_u32_le((read_gic(vm, VGIC_REDIST, affinity(cpu) | first + i * 4)? & 0xffff_ffff).to_u32()) }
+        }
+        for reg in icc_regs(vm, cpu)? { w.push_u64_le(read_gic(vm, VGIC_ICC, affinity(cpu) | reg)?) }
+    }
+    w.into_vec()
+}
+
+/// The GIC is new, so everything the `IC*` registers could clear is clear.
+priv fn restore_gic(vm: host.Vm, cpus: u64, saved: [u8]) needs { KvmSys, host.RamSys } fails { host.Error } {
+    let r = std.bytes.Reader.new(saved)
+    for (first, size) in DIST_REGS {
+        for i in 0..size / 4 { gic_attr(vm.gic, VGIC_DIST, first + i * 4, half(mut r)?)? }
+    }
+    for cpu in 0..cpus {
+        for (first, size) in REDIST_REGS {
+            for i in 0..size / 4 { gic_attr(vm.gic, VGIC_REDIST, affinity(cpu) | first + i * 4, half(mut r)?)? }
+        }
+        for reg in icc_regs(vm, cpu)? { gic_attr(vm.gic, VGIC_ICC, affinity(cpu) | reg, word(mut r)?)? }
+    }
+    if !r.is_empty() { fail bad_state() }
+}
+
+/// A vCPU's MPIDR affinity, where the GIC's per-CPU attributes want it.
+priv fn affinity(cpu: u64) -> u64 { ((cpu & 0xf) | (cpu >> 4 << 8)) << 32 }
+
+/// The CPU interface registers this host's GIC has.
+priv fn icc_regs(vm: host.Vm, cpu: u64) -> Vec<u64> needs { KvmSys, host.RamSys } fails { host.Error } {
+    let regs = ICC_REGS.to_vec()
+    // CTLR.PRIbits. Five priority bits need one active priority register of
+    // each kind, six need two and seven need four (GICv3, 12.2.1).
+    let bits = (read_gic(vm, VGIC_ICC, affinity(cpu) | ICC_CTLR)? >> 8 & 7) + 1
+    let active = if bits <= 5 { 1u64 } else { 1u64 << (bits - 5) }
+    for i in 0..std.num.min(active, 4) { regs.push(ICC_AP0R0 + i); regs.push(ICC_AP1R0 + i) }
+    regs
+}
+
+priv fn read_gic(vm: host.Vm, group: u64, attr: u64) -> u64 needs { KvmSys, host.RamSys } fails { host.Error } {
+    let cell = [0u64]
+    defer keep(cell)
+    let at = host.RamSys.address(cell)
+    let _ = on(.GetRegister, try KvmSys.ioctl_in(vm.gic, KVM_GET_DEVICE_ATTR, [group << 32, attr, at]))?
+    host.RamSys.load64(at)
+}
+
+/// Takes the pages of memory slot `slot` the guest wrote since the last call,
+/// one bit each, or `.None` if the VM doesn't track them.
+priv fn take_dirty(vm: host.Vm, slot: u64, pages: u64) -> Option<Vec<u64>> needs { KvmSys, host.RamSys } fails { host.Error } {
+    if !vm.track_dirty { return .None }
+    let blank: Vec<u64> = [0 for _ in 0..pages / 64 + 1]
+    defer keep(blank)
+    let at = host.RamSys.address(blank)
+    // `struct kvm_dirty_log`: the slot, then the bitmap's address.
+    let _ = on(.GetRegister, try KvmSys.ioctl_in(vm.fd, KVM_GET_DIRTY_LOG, [slot, at]))?
+    .Some([host.RamSys.load64(at + i * 8) for i in 0..blank.len()])
+}
+
+priv fn word(mut r: std.bytes.Reader) -> u64 fails { host.Error } {
+    match r.u64_le() { .Some(v) => v, .None => fail bad_state() }
+}
+
+priv fn half(mut r: std.bytes.Reader) -> u64 fails { host.Error } {
+    match r.u32_le() { .Some(v) => v.to_u64(), .None => fail bad_state() }
+}
+
+priv fn bad_state() -> host.Error { host.Error { op: .RestoreState, code: 0 } }

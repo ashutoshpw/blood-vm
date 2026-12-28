@@ -1,0 +1,80 @@
+/// Guest memory supplied by another process, through userfaultfd. The protocol
+/// is Firecracker's: docs/snapshotting/handling-page-faults-on-snapshot-resume.md.
+namespace host.kvm
+
+// `userfaultfd`'s number.
+const SYS_USERFAULTFD_ARM64: i64 = 282
+const SYS_USERFAULTFD_X86_64: i64 = 323
+const USERFAULTFD_IOC_NEW: u64 = 0xaa00
+const UFFDIO_API: u64 = 0xc018_aa3f
+const UFFDIO_REGISTER: u64 = 0xc020_aa00
+const UFFD_API: u64 = 0xaa
+/// The handler hears of memory the balloon gives back.
+const UFFD_EVENT_REMOVE: u64 = 1 << 3
+const REGISTER_MISSING: u64 = 1
+/// `O_CLOEXEC | O_NONBLOCK`.
+const UFFD_FLAGS: u64 = 0x8_0800
+
+const AF_UNIX: i32 = 1
+const SOCK_STREAM_CLOEXEC: i32 = 0x8_0001
+const MSG_NOSIGNAL: i32 = 0x4000
+/// `sizeof(sun_path)`, with its closing NUL.
+const PATH_MAX: u64 = 108
+
+/// Lets the process listening on the Unix socket `handler` fill in the pages of
+/// `ram` when they are first touched. If it dies, whoever touches one waits for
+/// ever.
+priv fn serve_faults(ram: host.Memory, handler: str) needs { KvmSys, host.RamSys } fails { host.Error, vmm.BadAddress } {
+    let uffd = open_userfaultfd()?
+    // `struct uffdio_api`: version, features, then the returned ioctls.
+    let _ = on(.UserFaults, try KvmSys.ioctl_in(uffd, UFFDIO_API, [UFFD_API, UFFD_EVENT_REMOVE, 0]))?
+    let regions: Vec<str> = []
+    let offset: u64 = 0
+    for r in ram.regions {
+        if r.size == 0 { continue }
+        let base = r.host(r.guest, r.size)?
+        // `struct uffdio_register`: start, length, mode, then the returned ioctls.
+        let _ = on(.UserFaults, try KvmSys.ioctl_in(uffd, UFFDIO_REGISTER, [base, r.size, REGISTER_MISSING, 0]))?
+        let page = host.RamSys.getpagesize()
+        // Firecracker's `page_size_kib` is in bytes too, whatever its name says.
+        regions.push("{\"base_host_virt_addr\":$base,\"size\":${r.size},\"offset\":$offset,\"page_size\":$page,\"page_size_kib\":$page}")
+        offset += r.size
+    }
+    // The socket stays open, so the handler can't see it close before it has
+    // read the message.
+    send_descriptor(connect(handler)?, "[${std.text.join(regions, ",")}]", uffd)?
+}
+
+/// Since Linux 6.1 a device file decides who may handle kernel faults.
+priv fn open_userfaultfd() -> i32 needs { KvmSys } fails { host.Error } {
+    if (try KvmSys.open(c"/dev/userfaultfd", O_RDWR_CLOEXEC)) is .Ok(device) {
+        return on(.UserFaults, try KvmSys.ioctl(device, USERFAULTFD_IOC_NEW, UFFD_FLAGS))?
+    }
+    let number = if std.os.host_cpu() is .X86_64 { SYS_USERFAULTFD_X86_64 } else { SYS_USERFAULTFD_ARM64 }
+    on(.UserFaults, try KvmSys.syscall(number, UFFD_FLAGS))?.to_i32()
+}
+
+priv fn connect(path: str) -> i32 needs { KvmSys } fails { host.Error } {
+    if path.len() >= PATH_MAX { fail host.Error { op: .UserFaults, code: std.os.ENAMETOOLONG.to_i64() } }
+    // `struct sockaddr_un`: family, then the path.
+    let address = std.bytes.Bytes.zeroed(2 + PATH_MAX)
+    address.put_u16_le(0, AF_UNIX.to_u16())
+    address.copy_from_str(2, path, 0, path.len())
+    let socket = on(.UserFaults, try KvmSys.socket(AF_UNIX, SOCK_STREAM_CLOEXEC, 0))?
+    let _ = on(.UserFaults, try KvmSys.connect(socket, address.view_of(), (2 + PATH_MAX).to_u32()))?
+    socket
+}
+
+/// Sends `text` with a copy of descriptor `fd` attached.
+priv fn send_descriptor(socket: i32, text: str, fd: i32) needs { KvmSys, host.RamSys } fails { host.Error } {
+    let body: Vec<u8> = std.bytes.of_str(text)
+    defer keep(body)
+    // `struct cmsghdr`: length 20, SOL_SOCKET and SCM_RIGHTS, then the descriptor.
+    let control = [20u64, 1 | 1 << 32, fd.to_u64()]
+    defer keep(control)
+    let vector = [host.RamSys.address_of(body), body.len()]
+    defer keep(vector)
+    // `struct msghdr`: no name, one vector, 24 bytes of control data, no flags.
+    let message = [0u64, 0, host.RamSys.address(vector), 1, host.RamSys.address(control), 24, 0]
+    let _ = on(.UserFaults, try KvmSys.sendmsg(socket, message, MSG_NOSIGNAL))?
+}

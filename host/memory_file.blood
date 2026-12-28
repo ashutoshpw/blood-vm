@@ -1,0 +1,367 @@
+/// Guest memory in files: the regions back to back, at the offsets
+/// `vmm.snapshot.State.memory` implies.
+namespace host
+
+/// The most one write takes. macOS refuses 2 GiB and more.
+const WRITE_MAX: u64 = 1 << 30
+
+const SEEK_END: i32 = 2
+
+/// Memory the hypervisor tracks as one: `size` bytes, `at` into `memory`
+/// and `offset` into the file.
+@derive(Copy)
+priv struct Piece { id: u64, memory: Region, at: u64, size: u64, offset: u64, attached: bool = true }
+
+/// Pages of a piece to write, as runs of neighbours: first page and length.
+priv struct Changed { piece: Piece, runs: Vec<(u64, u64)> }
+
+/// How `Memory.save` writes.
+@derive(Copy)
+pub struct Saving {
+    /// Only the pages changed since the last call. The rest of the file stays.
+    pub changed_only: bool
+    /// Waits for the disk.
+    pub sync: bool
+    /// The file is still one hole.
+    pub empty: bool
+    /// The disk starts on each step right away, and the last steps wait for it.
+    /// That leaves little to a later `fsync`. Only Linux can.
+    pub ahead: bool = false
+}
+
+/// Writes guest memory to `fd`, which has its size already. When all of it is
+/// written, pages of zeroes become holes. Changed pages count as clean
+/// afterwards, unless this fails. No vCPU may be running.
+///
+/// The guest may run from this very file, private copies aside. A page is
+/// therefore only cleared once it is known to be zero.
+pub fn Memory.save(m: Memory, vm: Vm, fd: i32, how: Saving) needs { RamSys, IoSys, Hypervisor, std.os.Libc } fails { Error, std.os.Errno } {
+    let copy = m.copy_to(vm, fd, how)?
+    try {
+        while copy.step()? {}
+        if how.sync { let _ = IoSys.fsync(fd)? }
+    } catch {
+        std.os.Errno { code } => {
+            copy.undo()
+            fail std.os.Errno { code }
+        }
+    }
+}
+
+/// Guest memory on its way to a file, step by step.
+///
+/// The guest may run meanwhile. A page it changes counts as changed again, so
+/// what the file has of that page doesn't matter: a later copy replaces it.
+pub struct Copy {
+    fd: i32
+    how: Saving
+    /// What counts as clean since this copy began.
+    taken: Vec<Changed>
+    steps: Vec<Step>
+    next: u64 = 0
+}
+
+@derive(Copy)
+priv enum Doing {
+    /// Write everything, or zeroes as holes.
+    Write, Pack
+    /// Make a hole.
+    Clear
+    /// Wait until the disk has it.
+    Settle
+}
+
+@derive(Copy)
+priv struct Step { piece: Piece, at: u64, len: u64, doing: Doing }
+
+/// The most one step writes, which bounds how long it takes.
+const STEP_MAX: u64 = 4 << 20
+
+/// Begins a copy. No vCPU may be running until this returns, or a page written
+/// by a device at that moment could be missed: `Region.note` comes before the write.
+pub fn Memory.copy_to(m: Memory, vm: Vm, fd: i32, how: Saving) -> Copy needs { RamSys, IoSys, Hypervisor, std.os.Libc } fails { Error, std.os.Errno } {
+    let c = Copy { fd, how, taken: [], steps: [] }
+    for piece in m.pieces() {
+        // Without tracking, nothing is ever clean.
+        let runs = if piece.attached && (how.changed_only || vm.track_dirty) { piece.take_changed(vm)? } else { [] }
+        c.taken.push(Changed { piece, runs })
+    }
+    c
+}
+
+/// Finds out what there is to write. The guest may run again: whatever it
+/// touches from now on has changed.
+priv fn Copy.plan(mut c: Copy) needs { RamSys, IoSys, std.os.Libc } {
+    let page = page_size()
+    for i in 0..c.taken.len() {
+        let p = c.taken[i].piece
+        if c.how.changed_only {
+            // A hole here would say that the older snapshot still holds.
+            for (first, count) in c.taken[i].runs { c.add(p, first * page, count * page, .Write) }
+            continue
+        }
+        // What was never touched holds zeroes.
+        let end: u64 = 0
+        for (first, count) in if p.attached { p.resident() } else { [] } {
+            c.add(p, end, first * page - end, .Clear)
+            c.add(p, first * page, count * page, .Pack)
+            end = (first + count) * page
+        }
+        c.add(p, end, p.size - end, .Clear)
+    }
+    if c.how.ahead { for i in 0..c.steps.len() { if !(c.steps[i].doing is .Clear) { c.steps.push(Step { doing: .Settle, ..c.steps[i] }) } } }
+}
+
+/// `SYNC_FILE_RANGE_WRITE`, and with it the flags to wait before and after.
+const START_WRITING: u32 = 2
+const FINISH_WRITING: u32 = 7
+
+/// Has the disk take a step's part of the file. It is only a head start: `fsync`
+/// reports what went wrong.
+priv fn Copy.to_disk(c: Copy, s: Step, flags: u32) needs { IoSys } {
+    if std.os.target() is .Linux { let _ = try IoSys.sync_file_range(c.fd, (s.piece.offset + s.at).to_i64(), s.len.to_i64(), flags) }
+}
+
+priv fn Copy.add(mut c: Copy, piece: Piece, at: u64, len: u64, doing: Doing) {
+    if len == 0 || doing is .Clear && c.how.empty { return }
+    // Making a hole is quick at any length.
+    let most = if doing is .Clear { len } else { STEP_MAX }
+    let done: u64 = 0
+    while done < len {
+        let part = std.num.min(len - done, most)
+        c.steps.push(Step { piece, at: at + done, len: part, doing })
+        done += part
+    }
+}
+
+/// Goes on with the copy. Returns false once all of it is written.
+pub fn Copy.step(mut c: Copy) -> bool needs { RamSys, IoSys, std.os.Libc } fails { std.os.Errno } {
+    if c.next == 0 && c.steps.is_empty() { c.plan() }
+    if c.next == c.steps.len() { return false }
+    let s = c.steps[c.next]
+    let p = s.piece
+    match s.doing {
+        .Write => write_out(c.fd, p.memory.base + p.at + s.at, s.len, p.offset + s.at)?
+        .Pack => p.write(c.fd, s.at, s.len, c.how.empty)?
+        .Clear => p.clear(c.fd, s.at, s.len, c.how.empty)?
+        .Settle => c.to_disk(s, FINISH_WRITING)
+    }
+    if c.how.ahead && s.doing is .Write | .Pack { c.to_disk(s, START_WRITING) }
+    c.next += 1
+    true
+}
+
+/// The bytes this copy writes, holes aside, once it has begun.
+pub fn Copy.size(c: Copy) -> u64 {
+    let total: u64 = 0
+    for s in c.steps { if s.doing is .Write | .Pack { total += s.len } }
+    total
+}
+
+/// Counts everything as changed again that this copy was to write.
+pub fn Copy.undo(c: Copy) needs { RamSys } {
+    let page = page_size()
+    for t in c.taken { for (first, count) in t.runs { t.piece.memory.note(t.piece.memory.guest + t.piece.at + first * page, count * page) } }
+}
+
+/// Writes `len` bytes `at` into the piece, pages of zeroes as holes.
+priv fn Piece.write(p: Piece, fd: i32, at: u64, len: u64, empty: bool) needs { RamSys, IoSys } fails { std.os.Errno } {
+    let page = page_size()
+    let from = p.memory.base + p.at
+    let done = at
+    while done < at + len {
+        let zero = RamSys.is_zero(from + done, page)
+        let end = done + page
+        while end < at + len && RamSys.is_zero(from + end, page) == zero { end += page }
+        if zero { p.clear(fd, done, end - done, empty)? } else { write_out(fd, from + done, end - done, p.offset + done)? }
+        done = end
+    }
+}
+
+/// `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`.
+const PUNCH_HOLE: i32 = 3
+
+/// Makes `len` bytes `at` into the piece, all of them zero, a hole in the file.
+/// Where the file system can't, they are written.
+priv fn Piece.clear(p: Piece, fd: i32, at: u64, len: u64, empty: bool) needs { RamSys, IoSys } fails { std.os.Errno } {
+    if empty || len == 0 { return }
+    if std.os.target() is .Linux && (try IoSys.fallocate(fd, PUNCH_HOLE, (p.offset + at).to_i64(), len.to_i64())) is .Ok(_) { return }
+    write_out(fd, p.memory.base + p.at + at, len, p.offset + at)?
+}
+
+/// All memory. A hotpluggable slot that isn't attached leaves a hole in the
+/// file, so the file's layout never changes.
+priv fn Memory.pieces(m: Memory) -> Vec<Piece> needs { RamSys } {
+    let out: Vec<Piece> = []
+    let offset: u64 = 0
+    for i in 0..MAX_REGIONS {
+        let r = m.regions[i]
+        if r.slot == 0 {
+            if r.size != 0 { out.push(Piece { id: i, memory: r, at: 0, size: r.size, offset }) }
+        } else {
+            for s in 0..r.size / r.slot {
+                let at = s * r.slot
+                out.push(Piece { id: HOTPLUG_SLOTS + s, memory: r, at, size: r.slot, offset: offset + at, attached: r.is_attached(r.guest + at, r.slot) })
+            }
+        }
+        offset += r.size
+    }
+    out
+}
+
+/// The pages changed since the last call. Without the hypervisor's help that is
+/// every page in memory.
+priv fn Piece.take_changed(p: Piece, vm: Vm) -> Vec<(u64, u64)> needs { RamSys, IoSys, Hypervisor, std.os.Libc } fails { Error, std.os.Errno } {
+    let pages = p.size / page_size()
+    let own = std.bytes.Bytes.zeroed(pages)
+    let bits = match Hypervisor.take_dirty(vm, p.id, pages)? {
+        .Some(log) => {
+            if p.memory.notes != 0 {
+                let notes = p.memory.notes + p.at / page_size()
+                RamSys.copy_out(notes, mut own.slice_mut(0, pages))
+                let _ = RamSys.fill(notes, 0, pages)
+            }
+            log
+        }
+        .None => return p.in_memory()
+    }
+    let noted = own.view_of()
+    for i in 0..pages { if noted[i] != 0 { vmm.pages.mark(mut bits, i) } }
+    vmm.pages.runs(bits, pages)
+}
+
+/// Every page that may hold something else than zeroes.
+priv fn Piece.resident(p: Piece) -> Vec<(u64, u64)> needs { RamSys, IoSys, std.os.Libc } {
+    if !p.memory.restored { return p.in_memory() }
+    // The rest of a restored guest's memory is still in its file. Holes there
+    // aren't read: through a mapping, that would fill them on tmpfs, for good.
+    if p.memory.file < 0 { return [(0, p.size / page_size())] }
+    vmm.pages.joined(p.in_memory(), data_pages(p.memory.file, p.offset, p.size), 0)
+}
+
+/// The pages in memory or swapped out. `mincore` is quick and works in a jail, but
+/// can't tell a swapped page from one nobody has touched. So if the host has
+/// anything in swap, the page table is asked, and without `/proc` it is all pages.
+priv fn Piece.in_memory(p: Piece) -> Vec<(u64, u64)> needs { RamSys, IoSys, std.os.Libc } {
+    let pages = p.size / page_size()
+    let present = std.bytes.Bytes.zeroed(pages)
+    let known = !swaps() && (try RamSys.mincore(p.memory.base + p.at, p.size, mut present.slice_mut(0, pages))) is .Ok(_) && !swaps()
+    if !known { return (try pages_in_use(p.memory.base + p.at, p.size)).ok() ?? [(0, pages)] }
+    let bits: Vec<u64> = [0 for _ in 0..pages / 64 + 1]
+    let seen = present.view_of()
+    for i in 0..pages { if seen[i] != 0 { vmm.pages.mark(mut bits, i) } }
+    vmm.pages.runs(bits, pages)
+}
+
+/// Whether anything is swapped out on this host, or might be. On macOS `mincore`
+/// reports such pages itself.
+priv fn swaps() -> bool needs { IoSys } {
+    if !(std.os.target() is .Linux) { return false }
+    // `struct sysinfo`: the ninth and tenth words are all swap and what is free of it.
+    let info: [u64; 16] = [0; 16]
+    (try IoSys.sysinfo(mut info)) is .Err(_) || info[8] != info[9]
+}
+
+/// The size of the file open as `fd`.
+pub fn file_size(fd: i32) -> u64 needs { IoSys } fails { std.os.Errno } { IoSys.lseek(fd, 0, SEEK_END)?.to_u64() }
+
+pub fn resize(fd: i32, size: u64) needs { IoSys } fails { std.os.Errno } { let _ = IoSys.ftruncate(fd, size.to_i64())? }
+
+priv fn write_out(fd: i32, from: u64, len: u64, offset: u64) needs { IoSys } fails { std.os.Errno } {
+    let done: u64 = 0
+    while done < len {
+        match try IoSys.pwritev(fd, [from + done, std.num.min(len - done, WRITE_MAX)], 1, (offset + done).to_i64()) {
+            .Ok(n) => { done += n.to_u64() }
+            .Err(e) if e.code == std.os.EINTR => {}
+            .Err(e) => fail e
+        }
+    }
+}
+
+/// Puts the file open as `fd` behind memory nobody has touched yet. The file is
+/// never written: the guest's changes stay private. Nothing is read until it is
+/// touched, so the cost doesn't depend on what the file holds.
+///
+/// Large holes in the file become fresh memory: a guest writing there would
+/// otherwise fill them on tmpfs, for good. In `huge` pages it also takes one fault
+/// for 2 MiB instead of 512. Looking for them takes time, so only a `sparse` file
+/// is searched. They are returned as runs of `vmm.working_set.PAGE`s, counted
+/// through the file.
+pub fn Memory.map_file(m: Memory, fd: i32, sparse: bool, huge: bool) -> Vec<(u64, u64)> needs { RamSys, IoSys } fails { std.os.Errno } {
+    let empty: Vec<(u64, u64)> = []
+    let no_reserve: i32 = if std.os.target() is .MacOs { 0x40 } else { 0x4000 }
+    let offset: u64 = 0
+    for r in m.regions {
+        if r.size == 0 { continue }
+        let _ = RamSys.mmap(r.base, r.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | no_reserve, fd, offset.to_i64())?
+        if sparse && std.os.target() is .Linux && (r.guest | r.base) % HUGE_PAGE == 0 {
+            for (at, len) in empty_blocks(fd, offset, r.size) {
+                let _ = RamSys.mmap(r.base + at, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | anonymous(), -1, 0)?
+                // A host without huge pages gives small ones.
+                let _ = try RamSys.madvise(r.base + at, len, if huge { MADV_HUGEPAGE } else { MADV_NOHUGEPAGE })
+                empty.push(((offset + at) / vmm.working_set.PAGE, len / vmm.working_set.PAGE))
+            }
+        }
+        offset += r.size
+    }
+    empty.sort_by { a, b => a.0.cmp(b.0) }
+    empty
+}
+
+const ENXIO: i32 = 6
+
+@derive(Copy)
+priv enum Seek { Data, Hole }
+
+/// Where the next data or hole is `at` bytes or more into the `size` bytes of the
+/// file from `offset` on, or `size`. `.None` if this file system can't tell.
+priv fn seek(fd: i32, offset: u64, size: u64, at: u64, what: Seek) -> Option<u64> needs { IoSys } {
+    let mac = std.os.target() is .MacOs
+    let whence: i32 = match what { .Data => if mac { 4 } else { 3 }, .Hole => if mac { 3 } else { 4 } }
+    match try IoSys.lseek(fd, (offset + at).to_i64(), whence) {
+        .Ok(found) => .Some(std.num.min(found.to_u64() - offset, size))
+        .Err(e) => if e.code == ENXIO { .Some(size) } else { .None }
+    }
+}
+
+/// The pages with data in `size` bytes of the file from `offset` on, as runs.
+/// Where the file system can't tell, that is all of them.
+priv fn data_pages(fd: i32, offset: u64, size: u64) -> Vec<(u64, u64)> needs { RamSys, IoSys } {
+    let page = page_size()
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < size {
+        let data = seek(fd, offset, size, at, .Data) ?? at
+        if data == size { break }
+        let hole = seek(fd, offset, size, data, .Hole) ?? size
+        // A file system may have smaller blocks than the host has pages.
+        let end = (std.num.max(hole, data + 1) + page - 1) / page
+        out.push((data / page, end - data / page))
+        at = end * page
+    }
+    out
+}
+
+/// Each run costs up to two mappings, of which Linux gives a process 65,530, and
+/// a few microseconds. A scattered file also costs time to look at.
+const RUNS_MAX: u64 = 256
+const LOOKS_MAX: u64 = 4096
+
+/// The longest runs of whole 2 MiB blocks without data in `size` bytes of the
+/// file from `offset` on: where each starts and its length, both in bytes.
+priv fn empty_blocks(fd: i32, offset: u64, size: u64) -> Vec<(u64, u64)> needs { IoSys } {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    for _ in 0..LOOKS_MAX {
+        if at + HUGE_PAGE > size { break }
+        let .Some(data) = seek(fd, offset, size, at, .Data) else { break }
+        let len = (data - at) / HUGE_PAGE * HUGE_PAGE
+        if len != 0 { out.push((at, len)) }
+        if data == size { break }
+        let .Some(hole) = seek(fd, offset, size, data, .Hole) else { break }
+        at = (hole + HUGE_PAGE - 1) & ~(HUGE_PAGE - 1)
+    }
+    out.sort_by { a, b => b.1.cmp(a.1) }
+    out.truncate(RUNS_MAX)
+    out
+}

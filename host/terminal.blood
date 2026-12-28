@@ -1,0 +1,31 @@
+/// The terminal the guest's console is on, if it is one.
+namespace host
+
+pub shareable extern service TerminalSys {
+    fn tcgetattr(fd: i32, @ptr mut settings: [u64]) -> i32 fails { std.os.Errno } = "tcgetattr";
+    fn tcsetattr(fd: i32, when: i32, @ptr settings: [u64]) -> i32 fails { std.os.Errno } = "tcsetattr";
+    fn tcgetpgrp(fd: i32) -> i32 fails { std.os.Errno } = "tcgetpgrp";
+    fn getpgrp() -> i32 = "getpgrp";
+}
+
+/// A `struct termios`, which takes 60 bytes on Linux and 72 on macOS.
+@derive(Copy)
+pub struct Terminal { priv settings: [u64; 16] }
+
+/// Leaves echoing, editing lines and Ctrl-C on standard input to the guest, as
+/// Firecracker does. Returns what `Terminal.restore` needs, or `.None` if this isn't
+/// a terminal or belongs to another program right now.
+pub fn hand_over_terminal() -> Option<Terminal> needs { TerminalSys } {
+    // Changing it from the background would stop this process.
+    if (try TerminalSys.tcgetpgrp(0)) != .Ok(TerminalSys.getpgrp()) { return .None }
+    let old: [u64; 16] = [0; 16]
+    if (try TerminalSys.tcgetattr(0, mut old)) is .Err(_) { return .None }
+    let raw = old
+    // `ICANON | ECHO | ISIG` in `c_lflag`: the fourth of 32-bit fields on Linux
+    // and of 64-bit ones on macOS.
+    if std.os.target() is .MacOs { raw[3] &= ~0x188 } else { raw[1] &= ~(0xb << 32) }
+    if (try TerminalSys.tcsetattr(0, 0, raw)) is .Err(_) { return .None }
+    .Some(Terminal { settings: old })
+}
+
+pub fn Terminal.restore(t: Terminal) needs { TerminalSys } { let _ = try TerminalSys.tcsetattr(0, 0, t.settings) }

@@ -1,0 +1,10 @@
+Package {
+    name: "host"
+    version: "0.1.0"
+    deps: [Dep { name: "vmm" }]
+    ffi: Ffi {
+        symbols: ["host_*", "hv_*", "mmap", "munmap", "memcpy", "bcopy", "memset", "mincore", "open", "close", "ioctl", "pread", "preadv", "pwritev", "lseek", "ftruncate", "fallocate", "sync_file_range", "sysinfo", "fsync", "getentropy", "pipe", "read", "write", "poll", "tcgetattr", "tcsetattr", "tcgetpgrp", "getpgrp", "_exit", "pthread_*", "signal", "syscall", "sigaction", "prctl", "readv", "writev", "fcntl", "eventfd", "madvise", "getpagesize", "clock", "clock_gettime", "mach_absolute_time", "os_release", "socket", "connect", "sendmsg"]
+        common: Link { c_sources: ["clean.c"] }
+        macos: Link { frameworks: ["Hypervisor"] }
+    }
+}

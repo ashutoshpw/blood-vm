@@ -1,0 +1,21 @@
+namespace host
+
+priv fn outcome(at: u64, len: u32) -> str needs { vmm.Random } {
+    try { vmm.Random.fill([vmm.virtio.Segment { at, len }])?; "filled" } catch {
+        vmm.BadAddress { .. } => "bad address"
+        vmm.NoRandom {} => "no random bytes"
+    }
+}
+
+test "the host's refusal of random bytes is reported" {
+    provide { RamSys, IoSys } {
+        let ram = Region.map(0, 4096)?
+        defer ram.unmap()
+        // Nothing is ever mapped at the second region's address.
+        provide { vmm.Random.Host(Memory.new(ram).with(Region { guest: 8192, size: 4096, base: 4096 })) } {
+            assert outcome(0, 600) == "filled"
+            assert outcome(8192, 16) == "no random bytes"
+            assert outcome(4096, 16) == "bad address"
+        }
+    }
+}

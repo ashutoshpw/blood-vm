@@ -1,0 +1,211 @@
+/// Saving and restoring a VM on KVM, x86-64. The order of the calls matters;
+/// Documentation/virt/kvm/api.rst gives some of the reasons.
+namespace host.kvm
+
+const KVM_GET_MSR_INDEX_LIST: u64 = 0xc004_ae02
+const KVM_GET_IRQCHIP: u64 = 0xc208_ae62
+const KVM_SET_IRQCHIP: u64 = 0x8208_ae63
+const KVM_SET_CLOCK: u64 = 0x4030_ae7b
+const KVM_GET_CLOCK: u64 = 0x8030_ae7c
+const KVM_GET_REGS: u64 = 0x8090_ae81
+const KVM_GET_MSRS: u64 = 0xc008_ae88
+const KVM_GET_CPUID2: u64 = 0xc008_ae91
+const KVM_GET_PIT2: u64 = 0x8070_ae9f
+const KVM_SET_PIT2: u64 = 0x4070_aea0
+const KVM_GET_DEBUGREGS: u64 = 0x8080_aea1
+const KVM_SET_DEBUGREGS: u64 = 0x4080_aea2
+const KVM_SET_TSC_KHZ: u64 = 0xaea2
+const KVM_GET_TSC_KHZ: u64 = 0xaea3
+const KVM_GET_XSAVE: u64 = 0x9000_aea4
+const KVM_SET_XSAVE: u64 = 0x5000_aea5
+const KVM_GET_XCRS: u64 = 0x8188_aea6
+const KVM_SET_XCRS: u64 = 0x4188_aea7
+const KVM_KVMCLOCK_CTRL: u64 = 0xaead
+const KVM_GET_XSAVE2: u64 = 0x9000_aecf
+
+const CAP_XSAVE2: u64 = 208
+/// Far more than KVM lists.
+const MAX_LISTED_MSRS: u64 = 1022
+/// The only register KVM has no other call for.
+const REG_SHADOW_STACK: u64 = 0x2030_0003_0000_0000
+
+/// Two PICs and the I/O APIC, each `struct kvm_irqchip`: which one and 512
+/// bytes of state.
+const CHIPS: u64 = 3
+const CHIP_WORDS: u64 = 64
+const PIT_WORDS: u64 = 14
+
+/// No exit may be pending: `run` completes them before it says `Kicked`.
+priv fn save_x86_cpu(vm: host.Vm, cpu: host.Cpu) -> vmm.snapshot.Cpu needs { KvmSys, host.RamSys } fails { host.Error } {
+    let fd = cpu.id.to_i32()
+    // This accepts a pending INIT or start-up signal, which changes the rest.
+    let mp_state = get(fd, KVM_GET_MP_STATE, 1)?[0] & 0xffff_ffff
+    let cpuid = cpuid_of(fd)?
+    // The clocks come before the local APIC. If its timer goes off in between,
+    // the guest gets the interrupt twice; the other way round it would get none.
+    let clock = read_msrs(fd, [vmm.x86.MSR_TSC, vmm.x86.MSR_TSC_DEADLINE])?
+    let kvm_clock = get(vm.fd, KVM_GET_CLOCK, 6)?
+    let state = vmm.x86.CpuState {
+        tsc_khz: tsc_khz(fd)
+        mp_state
+        ssp: if cpuid.has_shadow_stack() { shadow_stack(fd)? } else { 0 }
+        regs: get(fd, KVM_GET_REGS, vmm.x86.REGS_WORDS)?
+        sregs: get(fd, KVM_GET_SREGS, vmm.x86.SREGS_WORDS)?
+        xcrs: get(fd, KVM_GET_XCRS, vmm.x86.XCRS_WORDS)?
+        debug: get(fd, KVM_GET_DEBUGREGS, vmm.x86.DEBUG_WORDS)?
+        lapic: get(fd, KVM_GET_LAPIC, vmm.x86.LAPIC_WORDS)?
+        xsave: if vm.xsave_size == 0 { get(fd, KVM_GET_XSAVE, vmm.x86.XSAVE_WORDS)? } else { get(fd, KVM_GET_XSAVE2, xsave_words(vm))? }
+        msrs: read_msrs(fd, vmm.x86.msrs_to_save(listed_msrs(vm)?, cpuid))?
+        cpuid
+        // Any of the calls above may change them.
+        events: get(fd, KVM_GET_VCPU_EVENTS, vmm.x86.EVENTS_WORDS)?
+    }
+    vmm.snapshot.Cpu {
+        clock: vmm.x86.CpuClock { tsc: clock[2], deadline: clock[4], kvm_ns: kvm_clock[0] }.encode()
+        registers: state.encode()
+    }
+}
+
+/// Restores everything but the clocks into a vCPU that never ran.
+priv fn restore_x86_cpu(vm: host.Vm, cpu: host.Cpu, saved: [u8]) needs { KvmSys, host.RamSys } fails { host.Error } {
+    let fd = cpu.id.to_i32()
+    let s = vmm.x86.CpuState.decode(saved) catch { _ => fail bad_state() }
+    // KVM reads as much as this host's processor has, whatever the state holds.
+    if s.xsave.len() > xsave_words(vm) { fail bad_state() }
+    while s.xsave.len() < xsave_words(vm) { s.xsave.push(0) }
+
+    // The features decide what else is allowed.
+    set(fd, KVM_SET_CPUID2, s.cpuid.to_words())?
+    if s.tsc_khz != 0 && !vmm.x86.is_same_rate(s.tsc_khz, tsc_khz(fd)) {
+        let _ = on(.RestoreState, try KvmSys.ioctl(fd, KVM_SET_TSC_KHZ, s.tsc_khz))?
+    }
+    set(fd, KVM_SET_MP_STATE, [s.mp_state])?
+    set(fd, KVM_SET_REGS, s.regs)?
+    set(fd, KVM_SET_SREGS, s.sregs)?
+    set(fd, KVM_SET_XSAVE, s.xsave)?
+    set(fd, KVM_SET_XCRS, s.xcrs)?
+    set(fd, KVM_SET_DEBUGREGS, s.debug)?
+    // The special registers switch the local APIC on; some of the others need it.
+    set(fd, KVM_SET_LAPIC, s.lapic)?
+    write_msrs(fd, s.msrs)?
+    if s.cpuid.has_shadow_stack() {
+        let cell = [s.ssp]
+        defer keep(cell)
+        set(fd, KVM_SET_ONE_REG, [REG_SHADOW_STACK, host.RamSys.address(cell)])?
+    }
+    // The registers clear pending exceptions, so these come last.
+    set(fd, KVM_SET_VCPU_EVENTS, s.events)?
+    held_up(cpu)
+}
+
+/// Sets a vCPU's clocks to what was saved, or `ahead` nanoseconds later. The
+/// first vCPU must do it before the others start.
+priv fn restore_x86_clock(vm: host.Vm, cpu: host.Cpu, saved: [u8], ahead: u64) needs { KvmSys, host.RamSys } fails { host.Error } {
+    let fd = cpu.id.to_i32()
+    let was = vmm.x86.CpuClock.decode(saved) catch { _ => fail bad_state() }
+    let clock = was.after(ahead, tsc_khz(fd))
+    if cpu.index == 0 {
+        // KVM takes a counter within a second of the last one set for an attempt
+        // to set the same one, and gives the vCPU exactly that. So this moves far
+        // away first, and the other vCPUs then get the first one's counter.
+        write_msrs(fd, [1, vmm.x86.MSR_TSC, clock.tsc.wrapping_add(1 << 62)])?
+    }
+    write_msrs(fd, [1, vmm.x86.MSR_TSC, clock.tsc])?
+    // Guests compare the two clocks, so they are set as they were read: together.
+    if cpu.index == 0 { set(vm.fd, KVM_SET_CLOCK, [clock.kvm_ns, 0, 0, 0, 0, 0])? }
+    // KVM sets its timer by the counter, so not before that is right.
+    write_msrs(fd, [1, vmm.x86.MSR_TSC_DEADLINE, clock.deadline])?
+}
+
+/// Has the guest's watchdog ignore the time the vCPU stands still. KVM refuses
+/// if the guest doesn't use its clock, and then there is nothing to do.
+priv fn held_up(cpu: host.Cpu) needs { KvmSys } { let _ = try KvmSys.ioctl(cpu.id.to_i32(), KVM_KVMCLOCK_CTRL, 0) }
+
+/// Both PICs, the I/O APIC and the timer.
+priv fn save_chips(vm: host.Vm) -> Vec<u8> needs { KvmSys } fails { host.Error } {
+    let w = std.bytes.Writer.new()
+    for id in 0..CHIPS {
+        let chip: [u64; 65] = [0; 65]
+        chip[0] = id
+        let _ = on(.GetRegister, try KvmSys.ioctl_out(vm.fd, KVM_GET_IRQCHIP, mut chip))?
+        for i in 0..CHIP_WORDS { w.push_u64_le(chip[1 + i]) }
+    }
+    for word in get(vm.fd, KVM_GET_PIT2, PIT_WORDS)? { w.push_u64_le(word) }
+    w.into_vec()
+}
+
+/// The I/O APIC passes on what is pending, so the vCPUs' local APICs must have
+/// their state already.
+priv fn restore_chips(vm: host.Vm, saved: [u8]) needs { KvmSys } fails { host.Error } {
+    if saved.len() != (CHIPS * CHIP_WORDS + PIT_WORDS) * 8 { fail bad_state() }
+    let r = std.bytes.Reader.new(saved)
+    let chips: Vec<Vec<u64>> = []
+    for id in 0..CHIPS {
+        let chip: Vec<u64> = [id]
+        for _ in 0..CHIP_WORDS { chip.push(word(mut r)?) }
+        chips.push(chip)
+    }
+    let pit: Vec<u64> = []
+    for _ in 0..PIT_WORDS { pit.push(word(mut r)?) }
+    set(vm.fd, KVM_SET_PIT2, pit)?
+    for chip in chips { set(vm.fd, KVM_SET_IRQCHIP, chip)? }
+}
+
+/// How much `KVM_SET_XSAVE` reads.
+priv fn xsave_words(vm: host.Vm) -> u64 { std.num.max((vm.xsave_size + 7) / 8, vmm.x86.XSAVE_WORDS) }
+
+/// The guest's counter frequency, or zero if KVM can't tell.
+priv fn tsc_khz(fd: i32) -> u64 needs { KvmSys } { match try KvmSys.ioctl(fd, KVM_GET_TSC_KHZ, 0) { .Ok(khz) => khz.to_u64(), .Err(_) => 0 } }
+
+priv fn cpuid_of(fd: i32) -> vmm.x86.Cpuid needs { KvmSys } fails { host.Error } {
+    let table: [u64; 1281] = [0; 1281]
+    table[0] = MAX_CPUID_ENTRIES
+    let _ = on(.GetRegister, try KvmSys.ioctl_out(fd, KVM_GET_CPUID2, mut table))?
+    let cpuid = vmm.x86.Cpuid.from_words(table)
+    // KVM doesn't always say how many entries it filled in. The rest are zeros,
+    // which no real entry is: leaf 0 tells the highest one in EAX.
+    cpuid.leaves.retain { l => l.function != 0 || l.eax != 0 }
+    cpuid
+}
+
+priv fn listed_msrs(vm: host.Vm) -> Vec<u32> needs { KvmSys } fails { host.Error } {
+    // `struct kvm_msr_list`: the count, then the indexes, all of 32 bits.
+    let list: [u64; 512] = [0; 512]
+    list[0] = MAX_LISTED_MSRS
+    let _ = on(.GetRegister, try KvmSys.ioctl_out(vm.kvm, KVM_GET_MSR_INDEX_LIST, mut list))?
+    let count = std.num.min(list[0] & 0xffff_ffff, MAX_LISTED_MSRS)
+    [(list[(1 + i) / 2] >> ((1 + i) % 2 * 32) & 0xffff_ffff).to_u32() for i in 0..count]
+}
+
+/// Reads registers `indexes` as `struct kvm_msrs`: the count, then an index and
+/// a value each.
+priv fn read_msrs(fd: i32, indexes: [u64]) -> Vec<u64> needs { KvmSys } fails { host.Error } {
+    let msrs: Vec<u64> = [indexes.len()]
+    for index in indexes { msrs.push(index); msrs.push(0) }
+    // KVM stops at the first register it doesn't have and returns how many it did.
+    let done = on(.GetRegister, try KvmSys.ioctl_out(fd, KVM_GET_MSRS, mut msrs))?.to_u64()
+    if done != indexes.len() { fail host.Error { op: .GetRegister, code: indexes[done].to_i64() } }
+    msrs
+}
+
+priv fn write_msrs(fd: i32, msrs: [u64]) needs { KvmSys } fails { host.Error } {
+    let done = on(.RestoreState, try KvmSys.ioctl_in(fd, KVM_SET_MSRS, msrs))?.to_u64()
+    if done != msrs[0] { fail host.Error { op: .RestoreState, code: msrs[1 + 2 * done].to_i64() } }
+}
+
+priv fn shadow_stack(fd: i32) -> u64 needs { KvmSys, host.RamSys } fails { host.Error } {
+    let cell = [0u64]
+    defer keep(cell)
+    let at = host.RamSys.address(cell)
+    let _ = on(.GetRegister, try KvmSys.ioctl_in(fd, KVM_GET_ONE_REG, [REG_SHADOW_STACK, at]))?
+    host.RamSys.load64(at)
+}
+
+/// Asks KVM for a structure of `words` words.
+priv fn get(fd: i32, request: u64, words: u64) -> Vec<u64> needs { KvmSys } fails { host.Error } {
+    let out: Vec<u64> = [0 for _ in 0..words]
+    let _ = on(.GetRegister, try KvmSys.ioctl_out(fd, request, mut out))?
+    out
+}
+
+priv fn set(fd: i32, request: u64, words: [u64]) needs { KvmSys } fails { host.Error } { let _ = on(.RestoreState, try KvmSys.ioctl_in(fd, request, words))? }

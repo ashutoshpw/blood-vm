@@ -1,0 +1,292 @@
+/// The Linux backend for arm64 hosts: KVM. The x86-64 one is `kvm_x86.blood`.
+namespace host.kvm
+
+pub shareable extern service KvmSys {
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open";
+    fn ioctl(fd: i32, request: u64, ...arg: u64) -> i32 fails { std.os.Errno } = "ioctl";
+    /// `ioctl` whose argument is a structure, given as 64-bit words.
+    fn ioctl_in(fd: i32, request: u64, ...@ptr arg: [u64]) -> i32 fails { std.os.Errno } = "ioctl";
+    fn ioctl_out(fd: i32, request: u64, ...@ptr mut arg: [u64]) -> i32 fails { std.os.Errno } = "ioctl";
+    fn signal(number: i32, handler: std.ffi.CFn<fn(i32) -> ()>) -> u64 = "signal";
+    @c_symbol("host_on_kick") fn kick_handler() -> std.ffi.CFn<fn(i32) -> ()>;
+    fn eventfd(count: u32, flags: i32) -> i32 fails { std.os.Errno } = "eventfd";
+    fn close(fd: i32) -> i32 = "close";
+    fn syscall(number: i64, ...arg: u64) -> i64 fails { std.os.Errno } = "syscall";
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn connect(fd: i32, @ptr address: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect";
+    fn sendmsg(fd: i32, @ptr message: [u64], flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
+    fn pthread_self() -> u64 = "pthread_self";
+    fn pthread_kill(thread: u64, signal: i32) -> i32 = "pthread_kill";
+}
+
+/// The kick's only job is to interrupt KVM_RUN, so its handler does nothing.
+@c_fn("host_on_kick", signal_safe: true)
+fn on_kick(_signal: i32) {}
+
+/// SIGUSR1 on Linux.
+const KICK_SIGNAL: i32 = 10
+
+/// Holds `v` until the caller's block ends.
+priv fn keep<T>(_v: T) {}
+
+const O_RDWR_CLOEXEC: i32 = 0x8_0002
+const O_NONBLOCK_CLOEXEC: i32 = 0x8_0800
+
+const KVM_CREATE_VM: u64 = 0xae01
+const KVM_GET_VCPU_MMAP_SIZE: u64 = 0xae04
+const KVM_CREATE_VCPU: u64 = 0xae41
+const KVM_SET_USER_MEMORY_REGION: u64 = 0x4020_ae46
+const KVM_MEM_LOG_DIRTY_PAGES: u64 = 1 << 0
+const KVM_MEM_READONLY: u64 = 1 << 1
+const KVM_IRQ_LINE: u64 = 0x4008_ae61
+const KVM_IOEVENTFD: u64 = 0x4040_ae79
+const KVM_RUN: u64 = 0xae80
+const KVM_SET_ONE_REG: u64 = 0x4010_aeac
+const KVM_ARM_VCPU_INIT: u64 = 0x4020_aeae
+const KVM_ARM_PREFERRED_TARGET: u64 = 0x8020_aeaf
+const KVM_CREATE_DEVICE: u64 = 0xc00c_aee0
+const KVM_SET_DEVICE_ATTR: u64 = 0x4018_aee1
+
+const DEVICE_VGIC_V3: u64 = 7
+const VGIC_ADDR: u64 = 0
+const VGIC_ADDR_DIST: u64 = 2
+const VGIC_ADDR_REDIST: u64 = 3
+const VGIC_NR_IRQS: u64 = 3
+const VGIC_CTRL: u64 = 4
+
+const FEATURE_POWER_OFF: u64 = 1 << 0
+const FEATURE_PSCI_0_2: u64 = 1 << 2
+
+/// `KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM_CORE`; the index counts 32-bit words.
+const REG_CORE: u64 = 0x6030_0000_0010_0000
+const REG_PC: u64 = REG_CORE + 0x40
+const REG_PSTATE: u64 = REG_CORE + 0x42
+/// EL1h with debug, SError, IRQ and FIQ masked, as the arm64 boot protocol asks.
+const BOOT_PSTATE: u64 = 0x3c5
+
+// Offsets in `struct kvm_run`.
+const RUN_IMMEDIATE_EXIT: u64 = 1
+const RUN_EXIT_REASON: u64 = 8
+const RUN_MMIO_AT: u64 = 32
+const RUN_MMIO_DATA: u64 = 40
+const RUN_MMIO_LEN: u64 = 48
+const RUN_MMIO_IS_WRITE: u64 = 52
+const RUN_EVENT_TYPE: u64 = 32
+
+const EXIT_MMIO: u32 = 6
+const EXIT_INTR: u32 = 10
+const EXIT_SYSTEM_EVENT: u32 = 24
+const EVENT_SHUTDOWN: u32 = 1
+const EVENT_RESET: u32 = 2
+
+pub layer host.Hypervisor.Kvm: host.Hypervisor needs { KvmSys, host.RamSys } {
+    // The first VM on a host also makes KVM take over every CPU.
+    fn create_blank() -> Option<host.Blank> { (try open_blank()).ok() }
+    fn create_vm(config: host.VmConfig) -> host.Vm fails { host.Error, vmm.BadAddress } {
+        let vm = create_vm(config)?
+        errdefer close_vm(vm)
+        vm.gic = open_gic(vm.fd)?
+        vm
+    }
+    fn create_cpu(vm: host.Vm, index: u64) -> host.Cpu fails { host.Error } { create_cpu(vm, index)? }
+    fn close_cpu(cpu: host.Cpu) -> () { let _ = KvmSys.close(cpu.id.to_i32()) }
+    fn forget(vm: host.Vm, who: host.Kick) -> () { let _ = try host.RamSys.munmap(who.b, vm.page_size) }
+    fn close_vm(vm: host.Vm) -> () { close_vm(vm) }
+    fn finish_vm(vm: host.Vm, _cpus: u64) -> () fails { host.Error } { init_gic(vm.gic)? }
+    fn start(vm: host.Vm, cpu: host.Cpu, entry: u64, context: u64) -> () fails { host.Error } {
+        set_reg(cpu, REG_PSTATE, BOOT_PSTATE)?
+        set_reg(cpu, REG_PC, entry)?
+        set_reg(cpu, REG_CORE, context)?
+    }
+    fn run(mut cpu: host.Cpu) -> vmm.Exit fails { host.Error } { run(cpu)? }
+    fn kick_handle(cpu: host.Cpu) -> host.Kick { host.Kick { a: KvmSys.pthread_self(), b: cpu.page } }
+    fn kick(who: host.Kick) -> () { kick(who) }
+    fn complete_read(cpu: host.Cpu, value: u64) -> () fails { host.Error } {
+        // KVM_RUN moves this into the guest register when it re-enters.
+        host.RamSys.store64(cpu.page + RUN_MMIO_DATA, value)
+    }
+    fn starts_cpus() -> bool { true }
+    fn doorbell(vm: host.Vm, at: u64) -> i32 fails { host.Error } { doorbell(vm, at, .None)? }
+    fn ignore(vm: host.Vm, at: u64, value: u32) -> () fails { host.Error } {
+        // The kernel keeps what it needs of the descriptor.
+        let _ = KvmSys.close(doorbell(vm, at, .Some(value))?)
+    }
+    fn shows_registers() -> bool { true }
+    fn raise(vm: host.Vm, line: u32) -> () {
+        // Type 1 (SPI) in bits 24 to 27, then the interrupt ID.
+        pulse(vm, (1u64 << 24) | (vmm.layout.SPI_BASE + line).to_u64())
+    }
+    fn map_slot(vm: host.Vm, slot: host.Slot) -> () fails { host.Error } { set_slot(vm, slot, slot.size)? }
+    // KVM drops a slot that is given size zero.
+    fn unmap_slot(vm: host.Vm, slot: host.Slot) -> () fails { host.Error } { set_slot(vm, slot, 0)? }
+    fn serve_faults(ram: host.Memory, handler: str) -> () fails { host.Error, vmm.BadAddress } { serve_faults(ram, handler)? }
+    fn note_pause(_cpu: host.Cpu) -> () {}
+    fn save_cpu(_vm: host.Vm, cpu: host.Cpu) -> vmm.snapshot.Cpu fails { host.Error } { save_cpu(cpu)? }
+    fn restore_cpu(_vm: host.Vm, cpu: host.Cpu, saved: [u8]) -> () fails { host.Error } { restore_cpu(cpu, saved)? }
+    fn restore_clock(_vm: host.Vm, cpu: host.Cpu, saved: [u8], _elapsed: u64, _catch_up: bool) -> () fails { host.Error } { restore_clock(cpu, saved)? }
+    fn host_clock() -> u64 { 0 }
+    fn save_gic(vm: host.Vm, cpus: u64) -> Vec<u8> fails { host.Error } { save_gic(vm, cpus)? }
+    fn restore_gic(vm: host.Vm, cpus: u64, saved: [u8]) -> () fails { host.Error } { restore_gic(vm, cpus, saved)? }
+    fn take_dirty(vm: host.Vm, slot: u64, pages: u64) -> Option<Vec<u64>> fails { host.Error } { take_dirty(vm, slot, pages)? }
+}
+
+/// `struct kvm_userspace_memory_region`: slot and flags, guest address, size, host address.
+priv fn set_slot(vm: host.Vm, slot: host.Slot, size: u64) needs { KvmSys } fails { host.Error } {
+    let flags = if slot.read_only { KVM_MEM_READONLY } else if slot.is_ram && vm.track_dirty { KVM_MEM_LOG_DIRTY_PAGES } else { 0 }
+    let _ = on(.MapMemory, try KvmSys.ioctl_in(vm.fd, KVM_SET_USER_MEMORY_REGION, [slot.id | flags << 32, slot.guest, size, slot.host]))?
+}
+
+priv fn close_vm(vm: host.Vm) needs { KvmSys } {
+    if vm.gic >= 0 { let _ = KvmSys.close(vm.gic) }
+    let _ = KvmSys.close(vm.fd)
+    let _ = KvmSys.close(vm.kvm)
+}
+
+/// A descriptor that becomes readable when the guest stores a word at `at`: any
+/// word, or `only` this one.
+priv fn doorbell(vm: host.Vm, at: u64, only: Option<u32>) -> i32 needs { KvmSys } fails { host.Error } {
+    let bell = on(.Doorbell, try KvmSys.eventfd(0, O_NONBLOCK_CLOEXEC))?
+    errdefer { let _ = KvmSys.close(bell) }
+    // `struct kvm_ioeventfd`: value, address, length and descriptor, flags. Bit
+    // 0 of the flags makes the value matter.
+    let flags = if only.is_some() { 1 } else { 0 }
+    let _ = on(.Doorbell, try KvmSys.ioctl_in(vm.fd, KVM_IOEVENTFD, [(only ?? 0).to_u64(), at, 4 | bell.to_u64() << 32, flags, 0, 0, 0, 0]))?
+    bell
+}
+
+priv fn kick(who: host.Kick) needs { KvmSys, host.RamSys } {
+    // The flag covers a vCPU about to enter KVM_RUN, the signal one inside it.
+    let _ = host.RamSys.copy_in(who.b + RUN_IMMEDIATE_EXIT, [1])
+    let _ = KvmSys.pthread_kill(who.a, KICK_SIGNAL)
+}
+
+/// Raises and lowers interrupt `irq`, in the architecture's numbering.
+priv fn pulse(vm: host.Vm, irq: u64) needs { KvmSys } {
+    let _ = try KvmSys.ioctl_in(vm.fd, KVM_IRQ_LINE, [irq | 1 << 32])
+    let _ = try KvmSys.ioctl_in(vm.fd, KVM_IRQ_LINE, [irq])
+}
+
+priv fn open_blank() -> host.Blank needs { KvmSys } fails { host.Error } {
+    let kvm = on(.OpenHypervisor, try KvmSys.open(c"/dev/kvm", O_RDWR_CLOEXEC))?
+    errdefer { let _ = KvmSys.close(kvm) }
+    host.Blank { kvm, vm: on(.CreateVm, try KvmSys.ioctl(kvm, KVM_CREATE_VM, 0))? }
+}
+
+priv fn create_vm(config: host.VmConfig) -> host.Vm needs { KvmSys } fails { host.Error, vmm.BadAddress } {
+    let host.Blank { kvm, vm: fd } = config.blank ?? open_blank()?
+    errdefer {
+        let _ = KvmSys.close(fd)
+        let _ = KvmSys.close(kvm)
+    }
+    let log = if config.track_dirty { KVM_MEM_LOG_DIRTY_PAGES << 32 } else { 0 }
+    for i in 0..host.MAX_REGIONS {
+        let r = config.ram.regions[i]
+        if r.size == 0 { continue }
+        // `struct kvm_userspace_memory_region`: slot and flags, guest address, size, host address.
+        let slot = [i | log, r.guest, r.size, r.host(r.guest, r.size)?]
+        let _ = on(.MapMemory, try KvmSys.ioctl_in(fd, KVM_SET_USER_MEMORY_REGION, slot))?
+    }
+    let _ = KvmSys.signal(KICK_SIGNAL, KvmSys.kick_handler())
+    let page_size = on(.CreateVm, try KvmSys.ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0))?.to_u64()
+    host.Vm { fd, kvm, nested: false, cpus: config.cpus, smt: config.smt, page_size, track_dirty: config.track_dirty }
+}
+
+priv fn create_cpu(vm: host.Vm, index: u64) -> host.Cpu needs { KvmSys, host.RamSys } fails { host.Error } {
+    let cpu = open_cpu(vm, index)?
+    errdefer drop_cpu(vm, cpu)
+    let init: [u64; 4] = [0; 4]
+    let _ = on(.CreateCpu, try KvmSys.ioctl_out(vm.fd, KVM_ARM_PREFERRED_TARGET, mut init))?
+    // `struct kvm_vcpu_init` is the target, then seven 32-bit feature words.
+    let features = if index == 0 { FEATURE_PSCI_0_2 } else { FEATURE_PSCI_0_2 | FEATURE_POWER_OFF }
+    init[0] |= features << 32
+    let _ = on(.CreateCpu, try KvmSys.ioctl_in(cpu.id.to_i32(), KVM_ARM_VCPU_INIT, init))?
+    cpu
+}
+
+/// Creates a vCPU and maps the page on which KVM describes its exits.
+priv fn open_cpu(vm: host.Vm, index: u64) -> host.Cpu needs { KvmSys, host.RamSys } fails { host.Error } {
+    let fd = on(.CreateCpu, try KvmSys.ioctl(vm.fd, KVM_CREATE_VCPU, index))?
+    errdefer { let _ = KvmSys.close(fd) }
+    let page = on(.CreateCpu, try host.RamSys.mmap(0, vm.page_size, 3, 1, fd, 0))?
+    host.Cpu { index, id: fd.to_u64(), page: page.to_u64() }
+}
+
+/// Undoes `open_cpu`.
+priv fn drop_cpu(vm: host.Vm, cpu: host.Cpu) needs { KvmSys, host.RamSys } {
+    let _ = KvmSys.close(cpu.id.to_i32())
+    let _ = try host.RamSys.munmap(cpu.page, vm.page_size)
+}
+
+priv fn open_gic(vm: i32) -> i32 needs { KvmSys } fails { host.Error } {
+    // `struct kvm_create_device`: type, then the returned descriptor, then flags.
+    let device: [u64; 2] = [DEVICE_VGIC_V3, 0]
+    let _ = on(.CreateGic, try KvmSys.ioctl_out(vm, KVM_CREATE_DEVICE, mut device))?
+    (device[0] >> 32).to_i32()
+}
+
+/// KVM sizes the GIC by the vCPUs that exist, so this comes after them.
+priv fn init_gic(gic: i32) needs { KvmSys, host.RamSys } fails { host.Error } {
+    gic_attr(gic, VGIC_ADDR, VGIC_ADDR_DIST, vmm.layout.GIC_DIST)?
+    gic_attr(gic, VGIC_ADDR, VGIC_ADDR_REDIST, vmm.layout.GIC_REDIST)?
+    gic_attr(gic, VGIC_NR_IRQS, 0, 128)?
+    gic_attr(gic, VGIC_CTRL, 0, 0)?
+}
+
+priv fn gic_attr(gic: i32, group: u64, attr: u64, value: u64) needs { KvmSys, host.RamSys } fails { host.Error } {
+    let cell = [value]
+    defer keep(cell)
+    // `struct kvm_device_attr` holds the value's address.
+    let _ = on(.CreateGic, try KvmSys.ioctl_in(gic, KVM_SET_DEVICE_ATTR, [group << 32, attr, host.RamSys.address(cell)]))?
+}
+
+priv fn set_reg(cpu: host.Cpu, reg: u64, value: u64) needs { KvmSys, host.RamSys } fails { host.Error } {
+    let cell = [value]
+    defer keep(cell)
+    let _ = on(.SetRegister, try KvmSys.ioctl_in(cpu.id.to_i32(), KVM_SET_ONE_REG, [reg, host.RamSys.address(cell)]))?
+}
+
+/// Runs the guest until it needs something. Whatever it needed before is
+/// complete when this returns `Kicked`, because KVM sees to that first.
+priv fn run(cpu: host.Cpu) -> vmm.Exit needs { KvmSys, host.RamSys } fails { host.Error } {
+    loop {
+        let ran = try KvmSys.ioctl(cpu.id.to_i32(), KVM_RUN, 0)
+        if ran is .Err(e) {
+            if e.code == std.os.EINTR || e.code == std.os.EAGAIN {
+                let _ = host.RamSys.copy_in(cpu.page + RUN_IMMEDIATE_EXIT, [0])
+                return .Kicked
+            }
+            fail host.Error { op: .Run, code: e.code.to_i64() }
+        }
+        if explain(cpu)? is .Some(exit) { return exit }
+    }
+}
+
+/// What the guest needs, if anything.
+priv fn explain(cpu: host.Cpu) -> Option<vmm.Exit> needs { host.RamSys } fails { host.Error } {
+    let reason = host.RamSys.load32(cpu.page + RUN_EXIT_REASON)
+    match reason {
+        EXIT_MMIO => {
+            let at = host.RamSys.load64(cpu.page + RUN_MMIO_AT)
+            let size = host.RamSys.load32(cpu.page + RUN_MMIO_LEN).to_u8()
+            if host.RamSys.load32(cpu.page + RUN_MMIO_IS_WRITE) & 0xff == 0 { return .Some(.Read { at, size }) }
+            let value = host.RamSys.load64(cpu.page + RUN_MMIO_DATA)
+            if size < 8 { value &= (1 << (size.to_u64() * 8)) - 1 }
+            .Some(.Write { at, size, value })
+        }
+        EXIT_IO => port_exit(cpu)
+        EXIT_INTR => .Some(.Kicked)
+        EXIT_SYSTEM_EVENT => match host.RamSys.load32(cpu.page + RUN_EVENT_TYPE) {
+            EVENT_SHUTDOWN => .Some(.Shutdown)
+            EVENT_RESET => .Some(.Reset)
+            other => fail host.Error { op: .UnhandledExit, code: other.to_i64() }
+        }
+        _ => fail host.Error { op: .UnhandledExit, code: reason.to_i64() }
+    }
+}
+
+priv fn on<T>(op: host.Op, move got: Result<T, std.os.Errno>) -> T fails { host.Error } {
+    match move got {
+        .Ok(v) => v
+        .Err(e) => fail host.Error { op, code: e.code.to_i64() }
+    }
+}

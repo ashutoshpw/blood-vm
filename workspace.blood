@@ -1,4 +1,4 @@
 Workspace {
-    members: ["vmm"]
+    members: ["vmm", "host"]
     toolchain: "0.0.23"
 }

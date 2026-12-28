@@ -1,0 +1,32 @@
+namespace host
+
+test "messages arrive in order" {
+    provide { PipeSys } {
+        let p = Pipe.new()?
+        defer p.close()
+        assert !p.has_message()?
+        p.send(Message { tag: 1, a: 2, b: u64.MAX })?
+        p.send(Message { tag: 3 })?
+        assert p.has_message()?
+        assert p.receive()? == Message { tag: 1, a: 2, b: u64.MAX }
+        assert p.receive()? == Message { tag: 3 }
+    }
+}
+
+test "a broken pipe fails instead of trying forever" {
+    provide { PipeSys } {
+        let never_open = Pipe { out: 1_000_000, into: 1_000_000 }
+        assert (try never_open.send(Message { tag: 1 })) is .Err(std.os.Errno { code }) && code == std.os.EBADF
+        assert (try never_open.receive()) is .Err(std.os.Errno { code }) && code == std.os.EBADF
+        let p = Pipe.new()?
+        let _ = PipeSys.close(p.into)
+        assert (try p.receive()) is .Err(std.os.Errno { code }) && code == std.os.EPIPE
+        let _ = PipeSys.close(p.out)
+    }
+}
+
+test "a refused wait fails instead of finding nothing" {
+    // No process may have this many files open, so `poll` refuses.
+    let many = [Watch { fd: 0 } for _ in 0..3_000_000]
+    provide { PipeSys } { assert (try wait_any(many, 0)) is .Err(std.os.Errno { code }) && code == std.os.EINVAL }
+}

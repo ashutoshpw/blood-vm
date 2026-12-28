@@ -1,0 +1,101 @@
+/// Saving and restoring a VM on Hypervisor.framework.
+namespace host.hvf
+
+/// The framework takes a vector register by value. Alone in a structure, a
+/// vector travels the same way (AAPCS64, homogeneous aggregates).
+@repr(C)
+@derive(Copy)
+pub struct Vector { pub q: simd<u8, 16> }
+
+const REG_COUNT: u32 = 35
+const SIMD_COUNT: u32 = 32
+const DEBUG_COUNT: u16 = 16
+const SYS_DEBUG: u16 = 0x8004
+
+/// The system registers a guest at EL1 can change, by framework name. The ID
+/// registers are the framework's own and MPIDR follows from the vCPU's index.
+const SYS_REGS: [u16; 38] = [
+    0x8010, 0x8012, // MDCCINT, MDSCR
+    0xc080, 0xc081, 0xc082, // SCTLR, ACTLR, CPACR
+    0xc100, 0xc101, 0xc102, // TTBR0, TTBR1, TCR
+    0xc108, 0xc109, 0xc10a, 0xc10b, 0xc110, 0xc111, 0xc112, 0xc113, 0xc118, 0xc119, // pointer authentication keys
+    0xc200, 0xc201, 0xc208, 0xe208, // SPSR, ELR, SP_EL0, SP_EL1
+    0xc288, 0xc289, 0xc290, 0xc300, 0xc3a0, // AFSR0, AFSR1, ESR, FAR, PAR
+    0xc510, 0xc518, 0xc600, 0xc681, 0xc684, // MAIR, AMAIR, VBAR, CONTEXTIDR, TPIDR_EL1
+    0xc708, 0xd000, 0xde82, 0xde83, // CNTKCTL, CSSELR, TPIDR_EL0, TPIDRRO_EL0
+    0xdf1a, 0xdf19, // CNTV_CVAL, CNTV_CTL
+]
+
+/// The GIC CPU interface: SRE, CTLR, PMR, BPR0, BPR1, AP0R0, AP1R0, IGRPEN0, IGRPEN1.
+const ICC_REGS: [u16; 9] = [0xc665, 0xc664, 0xc230, 0xc643, 0xc663, 0xc644, 0xc648, 0xc666, 0xc667]
+
+priv fn save_cpu(c: host.Cpu) -> vmm.snapshot.Cpu needs { HvfSys } fails { host.Error } {
+    let clock = std.bytes.Writer.new()
+    let offset: u64 = 0
+    check(.GetRegister, HvfSys.hv_vcpu_get_vtimer_offset(c.id, mut offset))?
+    clock.push_u64_le(offset)
+    let w = std.bytes.Writer.new()
+    for reg in 0..REG_COUNT {
+        let value: u64 = 0
+        check(.GetRegister, HvfSys.hv_vcpu_get_reg(c.id, reg, mut value))?
+        w.push_u64_le(value)
+    }
+    for i in 0..SIMD_COUNT {
+        let q: [u8; 16] = [0; 16]
+        check(.GetRegister, HvfSys.hv_vcpu_get_simd_fp_reg(c.id, i, mut q))?
+        w.push_bytes(q)
+    }
+    for reg in sys_regs() {
+        let value: u64 = 0
+        check(.GetRegister, HvfSys.hv_vcpu_get_sys_reg(c.id, reg, mut value))?
+        w.push_u64_le(value)
+    }
+    for reg in ICC_REGS {
+        let value: u64 = 0
+        check(.GetRegister, HvfSys.hv_gic_get_icc_reg(c.id, reg, mut value))?
+        w.push_u64_le(value)
+    }
+    vmm.snapshot.Cpu { clock: clock.into_vec(), registers: w.into_vec() }
+}
+
+priv fn restore_cpu(c: host.Cpu, saved: [u8]) needs { HvfSys } fails { host.Error } {
+    let r = std.bytes.Reader.new(saved)
+    for reg in 0..REG_COUNT { check(.SetRegister, HvfSys.hv_vcpu_set_reg(c.id, reg, word(mut r)?))? }
+    for i in 0..SIMD_COUNT {
+        let .Some(q) = r.take(16) else { fail bad_state() }
+        check(.SetRegister, HvfSys.hv_vcpu_set_simd_fp_reg(c.id, i, Vector { q: std.simd.u8x16.load(q, 0) }))?
+    }
+    for reg in sys_regs() { check(.SetRegister, HvfSys.hv_vcpu_set_sys_reg(c.id, reg, word(mut r)?))? }
+    for reg in ICC_REGS { check(.SetRegister, HvfSys.hv_gic_set_icc_reg(c.id, reg, word(mut r)?))? }
+    if !r.is_empty() { fail bad_state() }
+}
+
+/// Every vCPU moves its offset by the same `elapsed`, so their counters agree.
+priv fn restore_clock(c: host.Cpu, saved: [u8], elapsed: u64) needs { HvfSys } fails { host.Error } {
+    let r = std.bytes.Reader.new(saved)
+    check(.SetRegister, HvfSys.hv_vcpu_set_vtimer_offset(c.id, word(mut r)?.wrapping_add(elapsed)))?
+}
+
+/// The distributor and redistributors, in the framework's own format.
+priv fn save_gic() -> Vec<u8> needs { HvfSys } fails { host.Error } {
+    let state = HvfSys.hv_gic_state_create()
+    if state == 0 { fail host.Error { op: .GetRegister, code: 0 } }
+    defer HvfSys.os_release(state)
+    let size: u64 = 0
+    check(.GetRegister, HvfSys.hv_gic_state_get_size(state, mut size))?
+    let data = std.bytes.Bytes.zeroed(size)
+    check(.GetRegister, HvfSys.hv_gic_state_get_data(state, mut data.slice_mut(0, size)))?
+    data.into_vec()
+}
+
+priv fn sys_regs() -> Vec<u16> {
+    let all = SYS_REGS.to_vec()
+    for n in 0..DEBUG_COUNT { for kind in 0..4 { all.push(SYS_DEBUG + n * 8 + kind.to_u16()) } }
+    all
+}
+
+priv fn word(mut r: std.bytes.Reader) -> u64 fails { host.Error } {
+    match r.u64_le() { .Some(v) => v, .None => fail bad_state() }
+}
+
+priv fn bad_state() -> host.Error { host.Error { op: .RestoreState, code: 0 } }

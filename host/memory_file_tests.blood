@@ -1,0 +1,68 @@
+namespace host
+
+/// A file without a name that has a byte at each of `data`, `offset` further on.
+priv fn sparse_file(size: u64, data: [u64], offset: u64) -> std.os.Fd needs { std.sys.Fs, std.os.Libc, IoSys } fails { std.os.Errno, std.sys.IoError } {
+    let path = "/tmp/bloodvm-holes-${std.perf.now_ns()}"
+    let file = std.os.open(path, std.os.O_RDWR | std.os.O_CREAT, 0o600)?
+    errdefer std.os.close_quiet(move file)
+    std.sys.Fs.remove(path)?
+    resize(file.borrow().raw_fd(), offset + size)?
+    for at in data { let _ = std.sys.Fs.write_at(file, offset + at, b"x")? }
+    move file
+}
+
+/// Its empty blocks, looked at from `offset` on: first block and count, by position.
+priv fn blocks(size: u64, data: [u64], offset: u64) -> Vec<(u64, u64)> needs { std.sys.Fs, std.os.Libc, IoSys } fails { std.os.Errno, std.sys.IoError } {
+    let file = sparse_file(size, data, offset)?
+    defer std.os.close_quiet(move file)
+    let runs = empty_blocks(file.borrow().raw_fd(), offset, size)
+    runs.sort_by { a, b => a.0.cmp(b.0) }
+    [(at / HUGE_PAGE, len / HUGE_PAGE) for (at, len) in runs]
+}
+
+test "only whole blocks without data count as empty" {
+    provide { IoSys, std.os.Libc, std.sys.SystemFs } {
+        for offset in [0u64, HUGE_PAGE * 3 + 65536] {
+            assert blocks(HUGE_PAGE * 8, [], offset)? == [(0, 8)]
+            // The last byte of one block and the first of another.
+            assert blocks(HUGE_PAGE * 8, [HUGE_PAGE * 2 - 1, HUGE_PAGE * 5], offset)? == [(0, 1), (2, 3), (6, 2)]
+            assert blocks(HUGE_PAGE * 3, [0, HUGE_PAGE, HUGE_PAGE * 3 - 1], offset)?.is_empty()
+            // Half a block at the end stays with the file.
+            assert blocks(HUGE_PAGE * 2 + HUGE_PAGE / 2, [0], offset)? == [(1, 1)]
+            assert blocks(HUGE_PAGE / 2, [], offset)?.is_empty()
+        }
+    }
+}
+
+test "a file of many holes gives a bounded number, the longest" {
+    provide { IoSys, std.os.Libc, std.sys.SystemFs } {
+        // Data in every other block, but for one longer gap at the end.
+        let runs = blocks(HUGE_PAGE * 603, [i * 2 * HUGE_PAGE for i in 0u64..300], 0)?
+        assert runs.len() == RUNS_MAX
+        assert runs[runs.len() - 1] == (599, 4)
+    }
+}
+
+test "every page with data counts, and few others" {
+    provide { RamSys, IoSys, std.os.Libc, std.sys.SystemFs } {
+        let size = HUGE_PAGE * 4
+        let pages = size / page_size()
+        for offset in [0u64, HUGE_PAGE + 65536] {
+            let data = [0u64, HUGE_PAGE + 70000, HUGE_PAGE * 2 - 1, HUGE_PAGE * 2, size - 1]
+            let file = sparse_file(size, data, offset)?
+            defer std.os.close_quiet(move file)
+            let runs = data_pages(file.borrow().raw_fd(), offset, size)
+            for at in data { assert vmm.pages.within(runs, at / page_size(), 1) == [(0, 1)] }
+            // File systems keep small neighbours of data, too, but not all of a block.
+            let total: u64 = 0
+            for (first, count) in runs { assert first + count <= pages; total += count }
+            assert total < pages / 2
+        }
+        let none = sparse_file(size, [], 0)?
+        defer std.os.close_quiet(move none)
+        assert data_pages(none.borrow().raw_fd(), 0, size).is_empty()
+        // A pipe can't tell, so all of it counts.
+        let pipe = provide { PipeSys } { Pipe.new()? }
+        assert data_pages(pipe.out, 0, size) == [(0, pages)]
+    }
+}

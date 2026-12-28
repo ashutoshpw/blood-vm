@@ -1,0 +1,59 @@
+/// Pipes for parking and waking threads, and `poll` for waiting on several.
+namespace host
+
+pub shareable extern service PipeSys {
+    fn read(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, data: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn poll(@ptr mut entries: [u64], count: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn close(fd: i32) -> i32 = "close";
+    fn exit(code: i32) = "_exit";
+    fn fcntl(fd: i32, command: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn pipe(@ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe";
+}
+
+/// A mailbox between threads. Messages are three words long.
+@derive(Copy)
+pub struct Pipe { pub out: i32, pub into: i32 }
+
+@derive(Copy, Eq, Show)
+pub struct Message { pub tag: u64, pub a: u64 = 0, pub b: u64 = 0 }
+
+const MESSAGE_SIZE: u64 = 24
+
+pub fn Pipe.new() -> Pipe needs { PipeSys } fails { std.os.Errno } {
+    let ends: [i32; 2] = [0; 2]
+    let _ = PipeSys.pipe(mut ends)?
+    Pipe { out: ends[0], into: ends[1] }
+}
+
+pub fn Pipe.close(p: Pipe) needs { PipeSys } {
+    let _ = PipeSys.close(p.out)
+    let _ = PipeSys.close(p.into)
+}
+
+/// Sends a message. It fails only if the pipe is broken.
+pub fn Pipe.send(p: Pipe, m: Message) needs { PipeSys } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.zeroed(MESSAGE_SIZE)
+    out.put_u64_le(0, m.tag)
+    out.put_u64_le(8, m.a)
+    out.put_u64_le(16, m.b)
+    // Writes this small are atomic, so only a signal can get in the way.
+    while (try PipeSys.write(p.into, out.view_of())) is .Err(e) { if e.code != std.os.EINTR { fail e } }
+}
+
+/// Waits for a message.
+pub fn Pipe.receive(p: Pipe) -> Message needs { PipeSys } fails { std.os.Errno } {
+    let m: [u8; 24] = [0; 24]
+    loop {
+        match try PipeSys.read(p.out, mut m) {
+            .Ok(24) => break
+            // Every sender is gone.
+            .Ok(_) => fail std.os.Errno { code: std.os.EPIPE }
+            .Err(e) => if e.code != std.os.EINTR { fail e }
+        }
+    }
+    Message { tag: std.bytes.load_u64_le(m, 0), a: std.bytes.load_u64_le(m, 8), b: std.bytes.load_u64_le(m, 16) }
+}
+
+/// Whether `receive` would return at once.
+pub fn Pipe.has_message(p: Pipe) -> bool needs { PipeSys } fails { std.os.Errno } { wait_any([Watch { fd: p.out }], 0)?[0] }

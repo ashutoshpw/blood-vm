@@ -1,0 +1,37 @@
+/// The virtio devices' registers, in memory the guest can read but not write.
+///
+/// A load that leaves the guest costs more than most requests' own work, and
+/// the driver makes one for every interrupt. Stores still reach the monitor.
+namespace host
+
+@derive(Copy)
+pub struct Panel {
+    /// One page per virtio slot; empty where the hypervisor can't do this.
+    priv pages: Region = Region { guest: 0, size: 0, base: 0 }
+    priv first_line: u32 = 0
+}
+
+pub fn Panel.none() -> Panel { Panel {} }
+
+/// Shows the guest a page for each of `count` virtio devices.
+pub fn Panel.open(vm: Vm, places: vmm.Places, count: u64) -> Panel needs { RamSys, Hypervisor } fails { std.os.Errno } {
+    if count == 0 || !Hypervisor.shows_registers() { return Panel {} }
+    let pages = Region.map(places.virtio, count * vmm.layout.MMIO_SLOT)?
+    let slot = Slot { id: PANEL_SLOT, guest: pages.guest, size: pages.size, host: pages.base, read_only: true }
+    if (try Hypervisor.map_slot(vm, slot)) is .Err(_) {
+        pages.unmap()
+        return Panel {}
+    }
+    Panel { pages, first_line: places.virtio_irq }
+}
+
+/// The guest must be gone.
+pub fn Panel.close(p: Panel) needs { RamSys } { p.pages.unmap() }
+
+fn Panel.show(p: Panel, line: u32, at: u64, word: u32) needs { RamSys } {
+    if p.pages.size == 0 { return }
+    let to = p.pages.base + (line - p.first_line).to_u64() * vmm.layout.MMIO_SLOT + at
+    RamSys.store32(to, word)
+    // Guests map registers uncached and might read past what is in our cache.
+    RamSys.clean(to)
+}

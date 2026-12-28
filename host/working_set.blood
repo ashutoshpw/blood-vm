@@ -1,0 +1,145 @@
+/// Finds out which guest pages a restored VM used, and prepares them for the
+/// next one restored from the same snapshot. Only Linux does either.
+namespace host
+
+const MADV_WILLNEED: i32 = 3
+const MADV_POPULATE_WRITE: i32 = 23
+
+// Bits of an entry in `/proc/self/pagemap`.
+const PAGE_IS_FILE: u64 = 1 << 61
+const PAGE_SWAPPED: u64 = 1 << 62
+const PAGE_PRESENT: u64 = 1 << 63
+
+/// The pages of memory behind a snapshot file that have been used since it was
+/// mapped, by the guest or by the monitor for it.
+///
+/// `pagemap` tells a private copy, made by a write, from a page of the file. Of
+/// the latter it shows too many: a fault also maps those of the 16 pages around
+/// it that the host has in its page cache.
+pub fn Memory.used(m: Memory) -> vmm.working_set.WorkingSet needs { IoSys, RamSys, std.os.Libc } fails { std.os.Errno } {
+    let file = std.os.open("/proc/self/pagemap", std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move file)
+    let page = page_size()
+    let scale = page / vmm.working_set.PAGE
+    let out = vmm.working_set.WorkingSet { written: [], read: [] }
+    let offset: u64 = 0
+    let entries: [u64; 512] = [0; 512]
+    for r in m.regions {
+        let at: u64 = 0
+        while at < r.size / page {
+            let count = std.num.min(r.size / page - at, 512)
+            page_entries(file.borrow().raw_fd(), r.base / page + at, count, mut entries)?
+            for i in 0..count {
+                let e = entries[i]
+                if e & (PAGE_PRESENT | PAGE_SWAPPED) == 0 { continue }
+                let run = (offset + (at + i) * scale, scale)
+                if e & PAGE_IS_FILE == 0 { extend(mut out.written, run) } else { extend(mut out.read, run) }
+            }
+            at += count
+        }
+        offset += r.size / vmm.working_set.PAGE
+    }
+    out
+}
+
+/// Reads what `pagemap`, open as `fd`, says of `count` pages from number `first` on.
+priv fn page_entries(fd: i32, first: u64, count: u64, mut entries: [u64]) needs { IoSys } fails { std.os.Errno } {
+    let got = IoSys.pread_words(fd, mut entries, count * 8, (first * 8).to_i64())?
+    if got != (count * 8).to_i64() { fail std.os.Errno { code: std.os.EIO } }
+}
+
+/// The pages of `size` bytes at `base` that are in memory or swapped out.
+priv fn pages_in_use(base: u64, size: u64) -> Vec<(u64, u64)> needs { IoSys, RamSys, std.os.Libc } fails { std.os.Errno } {
+    let file = std.os.open("/proc/self/pagemap", std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move file)
+    let out: Vec<(u64, u64)> = []
+    let pages = size / page_size()
+    let entries: [u64; 512] = [0; 512]
+    let at: u64 = 0
+    while at < pages {
+        let count = std.num.min(pages - at, 512)
+        page_entries(file.borrow().raw_fd(), base / page_size() + at, count, mut entries)?
+        for i in 0..count { if entries[i] & (PAGE_PRESENT | PAGE_SWAPPED) != 0 { extend(mut out, (at + i, 1)) } }
+        at += count
+    }
+    out
+}
+
+/// Adds the run `next` after the others.
+priv fn extend(mut runs: Vec<(u64, u64)>, next: (u64, u64)) {
+    let n = runs.len()
+    if n != 0 && runs[n - 1].0 + runs[n - 1].1 == next.0 { runs[n - 1].1 += next.1 } else { runs.push(next) }
+}
+
+/// One request reads at most the file's read-ahead window, which is this much
+/// unless the host's administrator chose otherwise.
+const READ_SIZE: u64 = 128 << 10
+/// Reading a gap of this many pages takes no longer than another request.
+const GAP: u64 = 16
+/// Pages in a block of `HUGE_PAGE`.
+const BLOCK: u64 = HUGE_PAGE / vmm.working_set.PAGE
+/// A block becomes a huge page if the guest wrote to this many of its pages. So
+/// it takes at most twice the memory it would have taken anyway.
+const DENSE: u64 = BLOCK / 2
+
+/// Prepares the pages `set` lists of memory that `map_file` has just put behind
+/// `fd`, leaving `empty` ranges of it to themselves. No guest may run yet.
+///
+/// The host starts to read all of them in large pieces. Blocks the guest wrote
+/// densely are copied into huge pages, if `huge` ones are wanted. What remains is
+/// returned for `copy_ahead`: host address and length.
+pub fn Memory.prepare(m: Memory, fd: i32, set: vmm.working_set.WorkingSet, empty: [(u64, u64)], huge: bool) -> Vec<(u64, u64)> needs { RamSys } fails { std.os.Errno } {
+    let out: Vec<(u64, u64)> = []
+    if !(std.os.target() is .Linux) { return out }
+    let page = vmm.working_set.PAGE
+    let written = vmm.pages.without(set.written, empty)
+    let read = vmm.pages.without(set.read, empty)
+    let offset: u64 = 0
+    for r in m.regions {
+        let count = r.size / page
+        let own = vmm.pages.within(written, offset, count)
+        for (first, len) in vmm.pages.joined(own, vmm.pages.within(read, offset, count), GAP) { read_ahead(r.base + first * page, len * page) }
+        // Only blocks that lie whole in the region, and no more mappings than for holes.
+        let blocks = if huge { vmm.pages.dense(vmm.pages.within(own, 0, count / BLOCK * BLOCK), BLOCK, DENSE) } else { [] }
+        blocks.truncate(RUNS_MAX)
+        for (first, len) in blocks { copy_huge(fd, r.base + first * page, len * page, (offset + first) * page)? }
+        for (first, len) in vmm.pages.without(own, blocks) { out.push((r.base + first * page, len * page)) }
+        offset += count
+    }
+    out
+}
+
+/// Has the host read `len` bytes behind the mapping at `from`, without waiting.
+priv fn read_ahead(from: u64, len: u64) needs { RamSys } {
+    let at: u64 = 0
+    while at < len {
+        let _ = try RamSys.madvise(from + at, std.num.min(len - at, READ_SIZE), MADV_WILLNEED)
+        at += READ_SIZE
+    }
+}
+
+/// Replaces the mapping `at` with a copy of the file in fresh huge pages. If it
+/// can't, the memory is lost and the restore must fail.
+priv fn copy_huge(fd: i32, at: u64, len: u64, offset: u64) needs { RamSys } fails { std.os.Errno } {
+    let _ = RamSys.mmap(at, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | anonymous(), -1, 0)?
+    let _ = try RamSys.madvise(at, len, MADV_HUGEPAGE)
+    let done: u64 = 0
+    while done < len {
+        match try RamSys.pread(fd, at + done, len - done, (offset + done).to_i64()) {
+            .Ok(0) => fail std.os.Errno { code: std.os.EIO }
+            .Ok(n) => { done += n.to_u64() }
+            .Err(e) => if e.code != std.os.EINTR { fail e }
+        }
+    }
+}
+
+/// Gives up to 2 MiB of the last of `ranges` their private copies, in one call
+/// instead of one page fault per page, and takes them off the list. Where the
+/// kernel can't (before Linux 5.14), the faults do it. A guest may be running.
+pub fn copy_ahead(mut ranges: Vec<(u64, u64)>) needs { RamSys } {
+    let last = ranges.len() - 1
+    let (at, len) = ranges[last]
+    let some = std.num.min(len, HUGE_PAGE)
+    let _ = try RamSys.madvise(at + len - some, some, MADV_POPULATE_WRITE)
+    if some == len { ranges.truncate(last) } else { ranges[last].1 -= some }
+}

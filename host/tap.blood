@@ -1,0 +1,80 @@
+/// Linux tap interfaces. macOS has no equivalent, so `open_tap` fails there.
+namespace host
+
+pub shareable extern service TapSys {
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open";
+    fn ioctl(fd: i32, request: u64, ...arg: u64) -> i32 fails { std.os.Errno } = "ioctl";
+    fn ioctl_in(fd: i32, request: u64, ...@ptr arg: [u64]) -> i32 fails { std.os.Errno } = "ioctl";
+    fn readv(fd: i32, @ptr iov: [u64], count: i32) -> i64 fails { std.os.Errno } = "readv";
+    fn writev(fd: i32, @ptr iov: [u64], count: i32) -> i64 fails { std.os.Errno } = "writev";
+    fn close(fd: i32) -> i32 = "close";
+}
+
+const O_RDWR_NONBLOCK_CLOEXEC: i32 = 0x8_0802
+
+const TUNSETIFF: u64 = 0x4004_54ca
+const TUNSETOFFLOAD: u64 = 0x4004_54d0
+const TUNSETVNETHDRSZ: u64 = 0x4004_54d8
+/// `IFF_TAP | IFF_NO_PI | IFF_VNET_HDR`.
+const TAP_FLAGS: u64 = 0x5002
+/// An interface name with its terminating NUL.
+const IFNAMSIZ: u64 = 16
+
+@derive(Eq, Show)
+pub enum TapOpenError {
+    /// This host has no tap interfaces.
+    Unsupported
+    BadName { name: str }
+    Refused { name: str, errno: i32 }
+}
+
+/// Attaches to the tap interface `name`, creating it if the process may.
+pub fn open_tap(name: str) -> vmm.TapId needs { TapSys } fails { TapOpenError } {
+    if !(std.os.target() is .Linux) { fail .Unsupported }
+    if name.len() >= IFNAMSIZ { fail .BadName { name: name.clone() } }
+    // `struct ifreq`: the name, then 16 bits of flags.
+    let request = std.bytes.Bytes.zeroed(40)
+    request.copy_from_str(0, name, 0, name.len())
+    request.put_u64_le(IFNAMSIZ, TAP_FLAGS)
+    let words: Vec<u64> = []
+    for i in 0..5u64 { words.push(std.bytes.load_u64_le(request.view_of(), i * 8)) }
+    try {
+        let fd = TapSys.open(c"/dev/net/tun", O_RDWR_NONBLOCK_CLOEXEC)?
+        errdefer { let _ = TapSys.close(fd) }
+        let _ = TapSys.ioctl_in(fd, TUNSETIFF, words)?
+        let _ = TapSys.ioctl_in(fd, TUNSETVNETHDRSZ, [vmm.net.HEADER_SIZE])?
+        vmm.TapId { id: fd.to_u32() }
+    } catch {
+        std.os.Errno { code } => fail .Refused { name: name.clone(), errno: code }
+    }
+}
+
+/// Tap interfaces as open descriptors; a `TapId` is the descriptor.
+pub layer vmm.Tap.Host(m: Memory): vmm.Tap needs { RamSys, TapSys } {
+    fn send(tap: vmm.TapId, frame: [vmm.virtio.Segment]) -> () fails { vmm.TapError } {
+        let iov = frame_vectors(m, frame)?
+        let _ = moved(try TapSys.writev(tap.id.to_i32(), iov, (iov.len() / 2).to_i32()))?
+    }
+    fn receive(tap: vmm.TapId, into: [vmm.virtio.Segment]) -> u64 fails { vmm.TapError } {
+        let iov = frame_vectors(m, into)?
+        moved(try TapSys.readv(tap.id.to_i32(), iov, (iov.len() / 2).to_i32()))?
+    }
+    fn set_offloads(tap: vmm.TapId, offloads: u32) -> () fails { vmm.TapError } {
+        if (try TapSys.ioctl(tap.id.to_i32(), TUNSETOFFLOAD, offloads.to_u64())) is .Err(_) { fail vmm.TapError.Failed }
+    }
+}
+
+/// One call moves one frame, so buffers past the most a call takes stay unused.
+priv fn frame_vectors(m: Memory, segments: [vmm.virtio.Segment]) -> Vec<u64> needs { RamSys } fails { vmm.TapError } {
+    try { vectors(m, segments[0..std.num.min(segments.len(), IOV_MAX)])? } catch {
+        vmm.DiskError.Address { bad } => fail vmm.TapError.Address { bad }
+        vmm.DiskError.Failed => fail vmm.TapError.Failed
+    }
+}
+
+priv fn moved(got: Result<i64, std.os.Errno>) -> u64 fails { vmm.TapError } {
+    match got {
+        .Ok(n) => n.to_u64()
+        .Err(e) => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { fail vmm.TapError.Empty } else { fail vmm.TapError.Failed }
+    }
+}

@@ -1,0 +1,159 @@
+/// Unix sockets behind `vmm.Streams`.
+///
+/// Every stream is watched by a kernel queue, epoll or kqueue, whose own
+/// descriptor turns readable when `ready` has something to report. The queue
+/// is edge-triggered: a stream the device can't serve yet never spins the main
+/// thread, and most transfers never touch the queue's settings.
+namespace host
+
+pub shareable extern service StreamSys {
+    fn readv(fd: i32, @ptr iov: [u64], count: i32) -> i64 fails { std.os.Errno } = "readv";
+    fn writev(fd: i32, @ptr iov: [u64], count: i32) -> i64 fails { std.os.Errno } = "writev";
+    fn signal(number: i32, action: u64) -> u64 = "signal";
+}
+
+/// The system calls sockets need. Only one of the two queues exists on a host.
+pub bundle SocketHost = { StreamSys, PipeSys, std.os.Libc, std.os.KqueueSys, std.os.EpollSys }
+
+const SIGPIPE: i32 = 13
+const SIG_IGN: u64 = 1
+const BACKLOG: i32 = 128
+const BATCH: u64 = 64
+
+/// Listens on a new socket at `path`. It fails if anything is there already,
+/// and leaves nothing of its own behind then.
+pub fn open_hub(path: str) -> vmm.StreamHub needs { SocketHost } fails { std.os.Errno } {
+    // Writing to a stream whose peer is gone must fail, not end the process.
+    let _ = StreamSys.signal(SIGPIPE, SIG_IGN)
+    let listener = std.os.unix_listen(path, BACKLOG)?
+    errdefer { let _ = try std.os.unlink(path) }
+    let ready = try std.os.set_nonblocking(listener)
+    let fd = std.os.into_raw(move listener)
+    errdefer { let _ = PipeSys.close(fd) }
+    ready?
+    let queue = if std.os.target() is .Linux { std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)? } else { std.os.KqueueSys.kqueue()? }
+    errdefer { let _ = PipeSys.close(queue) }
+    watch(queue, fd)?
+    vmm.StreamHub { listener: vmm.StreamId { id: fd.to_u32() }, queue: queue.to_u32() }
+}
+
+/// Reports every change that makes `fd` readable from now on, starting with
+/// what is there already. Closing `fd` ends it.
+priv fn watch(queue: i32, fd: i32) needs { SocketHost } fails { std.os.Errno } {
+    if std.os.target() is .Linux {
+        let _ = std.os.EpollSys.epoll_ctl(queue, std.os.EPOLL_CTL_ADD, fd, entry(fd, std.os.EPOLLIN))?
+    } else {
+        change(queue, fd, std.os.EVFILT_READ, std.os.EV_ADD | std.os.EV_CLEAR)?
+    }
+}
+
+priv fn entry(fd: i32, events: u32) -> std.os.EpollEntry {
+    std.os.ep_entry_for(std.os.host_cpu(), events | std.os.EPOLLET, fd.to_u64())
+}
+
+priv fn change(queue: i32, fd: i32, filter: i16, flags: u16) needs { std.os.KqueueSys } fails { std.os.Errno } {
+    let none = std.os.Kevent64.zero()
+    let _ = std.os.KqueueSys.kevent64_one(queue, std.os.Kevent64.change(fd.to_u64(), filter, flags, 0), 1, mut none, 0, 0, .None)?
+}
+
+/// Watches a new stream and hands it over; closes it if that can't be done.
+priv fn adopt(hub: vmm.StreamHub, move fd: std.os.Fd) -> Option<vmm.StreamId> needs { SocketHost } {
+    let raw = std.os.into_raw(move fd)
+    if (try watch(hub.queue.to_i32(), raw)) is .Err(_) {
+        let _ = PipeSys.close(raw)
+        return .None
+    }
+    .Some(vmm.StreamId { id: raw.to_u32() })
+}
+
+/// Sockets as open file descriptors; a `StreamId` is the descriptor.
+pub layer vmm.Streams.Sockets(m: Memory): vmm.Streams needs { RamSys, SocketHost } {
+    fn accept(hub: vmm.StreamHub) -> Option<vmm.StreamId> {
+        let listener = std.os.from_raw(hub.listener.id.to_i32())
+        let next = try std.os.accept_nonblocking(listener)
+        let _ = std.os.into_raw(move listener)
+        match move next { .Ok(fd) => adopt(hub, move fd), .Err(_) => .None }
+    }
+    fn connect(hub: vmm.StreamHub, path: str) -> Option<vmm.StreamId> {
+        match move (try std.os.unix_connect_nonblocking(path)) { .Ok(fd) => adopt(hub, move fd), .Err(_) => .None }
+    }
+    fn read(stream: vmm.StreamId, into: [vmm.virtio.Segment]) -> u64 fails { vmm.StreamError } { move_some(m, stream, into, false)? }
+    fn write(stream: vmm.StreamId, from: [vmm.virtio.Segment]) -> u64 fails { vmm.StreamError } { move_some(m, stream, from, true)? }
+    fn receive(stream: vmm.StreamId, mut out: [u8]) -> u64 fails { vmm.StreamError } {
+        loop { if settle(try PipeSys.read(stream.id.to_i32(), mut out))? is .Some(n) { return n } }
+    }
+    fn send(stream: vmm.StreamId, data: [u8]) -> u64 fails { vmm.StreamError } {
+        loop { if settle(try PipeSys.write(stream.id.to_i32(), data))? is .Some(n) { return n } }
+    }
+    fn watch_writable(hub: vmm.StreamHub, stream: vmm.StreamId, on: bool) -> () {
+        let queue = hub.queue.to_i32()
+        let fd = stream.id.to_i32()
+        // These fail only for a descriptor that isn't watched, and `adopt` saw to that.
+        if std.os.target() is .Linux {
+            let events = if on { std.os.EPOLLIN | std.os.EPOLLOUT } else { std.os.EPOLLIN }
+            let _ = try std.os.EpollSys.epoll_ctl(queue, std.os.EPOLL_CTL_MOD, fd, entry(fd, events))
+        } else {
+            let _ = try change(queue, fd, std.os.EVFILT_WRITE, if on { std.os.EV_ADD | std.os.EV_CLEAR } else { std.os.EV_DELETE })
+        }
+    }
+    fn ready(hub: vmm.StreamHub) -> Vec<vmm.StreamEvent> { if std.os.target() is .Linux { epoll_ready(hub.queue.to_i32()) } else { kqueue_ready(hub.queue.to_i32()) } }
+    fn close(stream: vmm.StreamId) -> () { let _ = PipeSys.close(stream.id.to_i32()) }
+}
+
+priv fn epoll_ready(queue: i32) -> Vec<vmm.StreamEvent> needs { std.os.EpollSys } {
+    let buffer = std.os.EpollEvents { words: [0; 256] }
+    let count: i32 = (try std.os.EpollSys.epoll_wait(queue, mut buffer, BATCH.to_i32(), 0)).ok() ?? 0
+    let layout = std.os.epoll_layout(std.os.host_cpu())
+    let ended = std.os.EPOLLHUP | std.os.EPOLLERR
+    let out: Vec<vmm.StreamEvent> = []
+    for i in 0..count.to_u64() {
+        let flags = std.os.ep_event_flags(buffer, layout, i)
+        out.push(vmm.StreamEvent {
+            stream: vmm.StreamId { id: std.os.ep_event_data(buffer, layout, i).to_u32() }
+            readable: flags & (std.os.EPOLLIN | ended) != 0
+            writable: flags & (std.os.EPOLLOUT | ended) != 0
+        })
+    }
+    out
+}
+
+priv fn kqueue_ready(queue: i32) -> Vec<vmm.StreamEvent> needs { std.os.KqueueSys } {
+    let buffer = std.os.KeventBatch64 { items: [std.os.Kevent64.zero(); 64] }
+    let now = std.os.Timespec { sec: 0, nsec: 0 }
+    let count: i32 = (try std.os.KqueueSys.kevent64_64(queue, .None, 0, mut buffer, BATCH.to_i32(), 0, .Some(now))).ok() ?? 0
+    let out: Vec<vmm.StreamEvent> = []
+    for i in 0..count.to_u64() {
+        let e = buffer.items[i]
+        out.push(vmm.StreamEvent {
+            stream: vmm.StreamId { id: e.ident.to_u32() }
+            readable: e.filter == std.os.EVFILT_READ
+            writable: e.filter == std.os.EVFILT_WRITE
+        })
+    }
+    out
+}
+
+/// What a transfer came to: `.None` if a signal cut it short.
+priv fn settle(result: Result<i64, std.os.Errno>) -> Option<u64> fails { vmm.StreamError } {
+    match result {
+        .Ok(n) => .Some(n.to_u64())
+        .Err(e) if e.code == std.os.EINTR => .None
+        .Err(e) if e.code == std.os.EAGAIN => fail vmm.StreamError.Blocked
+        .Err(_) => fail vmm.StreamError.Failed
+    }
+}
+
+/// Moves what the socket has room or data for, between it and guest memory.
+priv fn move_some(m: Memory, stream: vmm.StreamId, segments: [vmm.virtio.Segment], out: bool) -> u64 needs { RamSys, StreamSys } fails { vmm.StreamError } {
+    let iov = match try vectors(m, segments) {
+        .Ok(v) => v
+        .Err(.Address { bad }) => fail vmm.StreamError.Address { bad }
+        .Err(_) => fail vmm.StreamError.Failed
+    }
+    let fd = stream.id.to_i32()
+    let count = std.num.min(iov.len() / 2, IOV_MAX).to_i32()
+    loop {
+        let moved = if out { try StreamSys.writev(fd, iov, count) } else { try StreamSys.readv(fd, iov, count) }
+        if settle(moved)? is .Some(n) { return n }
+    }
+}

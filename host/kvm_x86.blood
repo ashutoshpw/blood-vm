@@ -1,0 +1,207 @@
+/// The Linux backend for x86-64 hosts: KVM. It shares what doesn't depend on
+/// the processor with the arm64 backend in `kvm.blood`.
+namespace host.kvm
+
+const KVM_CHECK_EXTENSION: u64 = 0xae03
+const KVM_GET_SUPPORTED_CPUID: u64 = 0xc008_ae05
+const KVM_SET_TSS_ADDR: u64 = 0xae47
+const KVM_CREATE_IRQCHIP: u64 = 0xae60
+const KVM_CREATE_PIT2: u64 = 0x4040_ae77
+const KVM_SET_REGS: u64 = 0x4090_ae82
+const KVM_GET_SREGS: u64 = 0x8138_ae83
+const KVM_SET_SREGS: u64 = 0x4138_ae84
+const KVM_SET_MSRS: u64 = 0x4008_ae89
+const KVM_SET_FPU: u64 = 0x41a0_ae8d
+const KVM_GET_LAPIC: u64 = 0x8400_ae8e
+const KVM_SET_LAPIC: u64 = 0x4400_ae8f
+const KVM_SET_CPUID2: u64 = 0x4008_ae90
+const KVM_ENABLE_CAP: u64 = 0x4068_aea3
+const KVM_X86_SET_MSR_FILTER: u64 = 0x4188_aec6
+
+const CAP_EXCEPTION_PAYLOAD: u64 = 164
+const CAP_PMU_CAPABILITY: u64 = 212
+const PMU_CAP_DISABLE: u64 = 1
+/// Port 0x61 is answered in the kernel.
+const PIT_SPEAKER_DUMMY: u64 = 1
+/// Room for all the CPUID entries KVM can return.
+const MAX_CPUID_ENTRIES: u64 = 256
+
+const SYS_ARCH_PRCTL: i64 = 158
+const ARCH_GET_XCOMP_SUPP: u64 = 0x1021
+const ARCH_REQ_XCOMP_GUEST_PERM: u64 = 0x1025
+const XFEATURE_TILE_DATA: u64 = 18
+
+const EXIT_IO: u32 = 2
+// Offsets in `struct kvm_run` for a port access.
+const RUN_IO_DIRECTION: u64 = 32
+const RUN_IO_COUNT: u64 = 36
+const RUN_IO_DATA_OFFSET: u64 = 40
+
+pub shareable extern service ArchSys {
+    fn syscall(number: i64, ...a: u64, b: u64) -> i64 fails { std.os.Errno } = "syscall";
+    fn syscall_out(number: i64, ...a: u64, @ptr mut out: [u64]) -> i64 fails { std.os.Errno } = "syscall";
+}
+
+pub layer host.Hypervisor.KvmX86: host.Hypervisor needs { KvmSys, ArchSys, host.RamSys, std.sys.Clock } {
+    fn create_blank() -> Option<host.Blank> { (try open_blank()).ok() }
+    fn create_vm(config: host.VmConfig) -> host.Vm fails { host.Error, vmm.BadAddress } {
+        allow_tile_data()?
+        let vm = create_vm(config)?
+        errdefer close_vm(vm)
+        equip(mut vm)?
+        vm
+    }
+    fn create_cpu(vm: host.Vm, index: u64) -> host.Cpu fails { host.Error } {
+        let cpu = open_cpu(vm, index)?
+        errdefer drop_cpu(vm, cpu)
+        prepare_cpu(vm, cpu)?
+        cpu
+    }
+    fn close_cpu(cpu: host.Cpu) -> () { let _ = KvmSys.close(cpu.id.to_i32()) }
+    fn forget(vm: host.Vm, who: host.Kick) -> () { let _ = try host.RamSys.munmap(who.b, vm.page_size) }
+    fn close_vm(vm: host.Vm) -> () { close_vm(vm) }
+    fn finish_vm(_vm: host.Vm, _cpus: u64) -> () fails { host.Error } {}
+    fn start(_vm: host.Vm, cpu: host.Cpu, entry: u64, context: u64) -> () fails { host.Error } {
+        let protocol = vmm.x86.protocol_of(context)
+        let fd = cpu.id.to_i32()
+        let sregs: [u64; 39] = [0; 39]
+        let _ = on(.GetRegister, try KvmSys.ioctl_out(fd, KVM_GET_SREGS, mut sregs))?
+        vmm.x86.enter_protocol(mut sregs, protocol)
+        let _ = on(.SetRegister, try KvmSys.ioctl_in(fd, KVM_SET_SREGS, sregs))?
+        let _ = on(.SetRegister, try KvmSys.ioctl_in(fd, KVM_SET_REGS, vmm.x86.boot_registers(entry, protocol)))?
+    }
+    fn run(mut cpu: host.Cpu) -> vmm.Exit fails { host.Error } { run(cpu)? }
+    fn kick_handle(cpu: host.Cpu) -> host.Kick { host.Kick { a: KvmSys.pthread_self(), b: cpu.page } }
+    fn kick(who: host.Kick) -> () { kick(who) }
+    fn doorbell(vm: host.Vm, at: u64) -> i32 fails { host.Error } { doorbell(vm, at, .None)? }
+    fn ignore(vm: host.Vm, at: u64, value: u32) -> () fails { host.Error } {
+        // The kernel keeps what it needs of the descriptor.
+        let _ = KvmSys.close(doorbell(vm, at, .Some(value))?)
+    }
+    fn shows_registers() -> bool { true }
+    fn map_slot(vm: host.Vm, slot: host.Slot) -> () fails { host.Error } { set_slot(vm, slot, slot.size)? }
+    fn unmap_slot(vm: host.Vm, slot: host.Slot) -> () fails { host.Error } { set_slot(vm, slot, 0)? }
+    fn complete_read(cpu: host.Cpu, value: u64) -> () fails { host.Error } {
+        let at = if host.RamSys.load32(cpu.page + RUN_EXIT_REASON) == EXIT_IO {
+            host.RamSys.load64(cpu.page + RUN_IO_DATA_OFFSET)
+        } else {
+            RUN_MMIO_DATA
+        }
+        host.RamSys.store64(cpu.page + at, value)
+    }
+    /// The guest starts the others through their local APICs.
+    fn starts_cpus() -> bool { true }
+    fn raise(vm: host.Vm, line: u32) -> () { pulse(vm, line.to_u64()) }
+    fn serve_faults(ram: host.Memory, handler: str) -> () fails { host.Error, vmm.BadAddress } { serve_faults(ram, handler)? }
+    fn note_pause(cpu: host.Cpu) -> () { held_up(cpu) }
+    fn save_cpu(vm: host.Vm, cpu: host.Cpu) -> vmm.snapshot.Cpu fails { host.Error } { save_x86_cpu(vm, cpu)? }
+    fn restore_cpu(vm: host.Vm, cpu: host.Cpu, saved: [u8]) -> () fails { host.Error } { restore_x86_cpu(vm, cpu, saved)? }
+    fn restore_clock(vm: host.Vm, cpu: host.Cpu, saved: [u8], elapsed: u64, catch_up: bool) -> () fails { host.Error } {
+        // This host's clock may be behind the one that took the snapshot.
+        restore_x86_clock(vm, cpu, saved, if catch_up && elapsed <= i64.MAX.to_u64() { elapsed } else { 0 })?
+    }
+    /// The time of day, which another host agrees on.
+    fn host_clock() -> u64 { std.num.max(std.time.wall_ns(), 0).to_u64() }
+    fn save_gic(vm: host.Vm, _cpus: u64) -> Vec<u8> fails { host.Error } { save_chips(vm)? }
+    fn restore_gic(vm: host.Vm, _cpus: u64, saved: [u8]) -> () fails { host.Error } { restore_chips(vm, saved)? }
+    fn take_dirty(vm: host.Vm, slot: u64, pages: u64) -> Option<Vec<u64>> fails { host.Error } { take_dirty(vm, slot, pages)? }
+}
+
+/// Everything KVM must have before the first vCPU: interrupt controllers, a
+/// timer, room for its own pages, and no performance counters for the guest.
+priv fn equip(mut vm: host.Vm) needs { KvmSys, host.RamSys } fails { host.Error } {
+    if on(.CreateVm, try KvmSys.ioctl(vm.fd, KVM_CHECK_EXTENSION, CAP_PMU_CAPABILITY))?.to_u64() & PMU_CAP_DISABLE != 0 {
+        enable(vm, CAP_PMU_CAPABILITY, PMU_CAP_DISABLE)?
+    }
+    vm.vendor = .Some(supported_cpuid(vm)?.vendor() catch { _ => fail host.Error { op: .SetCpuid, code: 0 } })
+    if vm.vendor == .Some(.Amd) { hide_amd_counters(vm)? }
+    vm.xsave_size = on(.CreateVm, try KvmSys.ioctl(vm.fd, KVM_CHECK_EXTENSION, CAP_XSAVE2))?.to_u64()
+    if (try KvmSys.ioctl(vm.fd, KVM_CHECK_EXTENSION, CAP_EXCEPTION_PAYLOAD)) is .Ok(1) { enable(vm, CAP_EXCEPTION_PAYLOAD, 1)? }
+    let _ = on(.CreateVm, try KvmSys.ioctl(vm.fd, KVM_SET_TSS_ADDR, vmm.x86.TSS))?
+    let _ = on(.CreateIrqChip, try KvmSys.ioctl(vm.fd, KVM_CREATE_IRQCHIP, 0))?
+    let pit: [u64; 8] = [PIT_SPEAKER_DUMMY, 0, 0, 0, 0, 0, 0, 0]
+    let _ = on(.CreateIrqChip, try KvmSys.ioctl_in(vm.fd, KVM_CREATE_PIT2, pit))?
+}
+
+/// `struct kvm_enable_cap`: capability, arguments, padding.
+priv fn enable(vm: host.Vm, capability: u64, argument: u64) needs { KvmSys } fails { host.Error } {
+    let request: [u64; 13] = [0; 13]
+    request[0] = capability
+    request[1] = argument
+    let _ = on(.CreateVm, try KvmSys.ioctl_in(vm.fd, KVM_ENABLE_CAP, request))?
+}
+
+/// Before Linux 5.18, and for some registers after it, only a filter keeps AMD
+/// guests from the performance counters.
+priv fn hide_amd_counters(vm: host.Vm) needs { KvmSys, host.RamSys } fails { host.Error } {
+    // A clear bit denies the register.
+    let deny = [0u64]
+    defer keep(deny)
+    // `struct kvm_msr_filter`: allow by default, then sixteen ranges of flags
+    // (read and write), count, first register and bitmap.
+    let filter: [u64; 49] = [0; 49]
+    for (i, first, count) in [(0u64, 0xc001_0000u64, 8u64), (1, 0xc001_0200, 12), (2, 0xc000_0300, 4)] {
+        filter[1 + i * 3] = 3 | count << 32
+        filter[2 + i * 3] = first
+        filter[3 + i * 3] = host.RamSys.address(deny)
+    }
+    let _ = on(.CreateVm, try KvmSys.ioctl_in(vm.fd, KVM_X86_SET_MSR_FILTER, filter))?
+}
+
+/// Lets guests use AMX tiles, whose state Linux doesn't hand out by default.
+/// Kernels that can't, answer EINVAL, and then KVM doesn't offer tiles.
+priv fn allow_tile_data() needs { ArchSys } fails { host.Error } {
+    let features: [u64; 1] = [0]
+    if (try ArchSys.syscall_out(SYS_ARCH_PRCTL, ARCH_GET_XCOMP_SUPP, mut features)) is .Err(_) { return }
+    if features[0] >> XFEATURE_TILE_DATA & 1 == 0 { return }
+    match try ArchSys.syscall(SYS_ARCH_PRCTL, ARCH_REQ_XCOMP_GUEST_PERM, XFEATURE_TILE_DATA) {
+        .Err(e) if e.code != std.os.EINVAL => fail host.Error { op: .CreateVm, code: e.code.to_i64() }
+        _ => {}
+    }
+}
+
+priv fn supported_cpuid(vm: host.Vm) -> vmm.x86.Cpuid needs { KvmSys } fails { host.Error } {
+    let table: [u64; 1281] = [0; 1281]
+    table[0] = MAX_CPUID_ENTRIES
+    let _ = on(.SetCpuid, try KvmSys.ioctl_out(vm.kvm, KVM_GET_SUPPORTED_CPUID, mut table))?
+    vmm.x86.Cpuid.from_words(table)
+}
+
+/// Sets what a vCPU keeps when the guest starts it with an INIT signal.
+priv fn prepare_cpu(vm: host.Vm, cpu: host.Cpu) needs { KvmSys } fails { host.Error } {
+    let fd = cpu.id.to_i32()
+    let cpuid = supported_cpuid(vm)?
+    if (try cpuid.adjust(cpu.index.to_u32(), vm.cpus.to_u32(), vm.smt)) is .Err(_) { fail host.Error { op: .SetCpuid, code: 0 } }
+    let _ = on(.SetCpuid, try KvmSys.ioctl_in(fd, KVM_SET_CPUID2, cpuid.to_words()))?
+    let msrs = vmm.x86.boot_msrs()
+    // KVM returns how many it set and stops at the first it doesn't know.
+    let set = on(.SetRegister, try KvmSys.ioctl_in(fd, KVM_SET_MSRS, msrs))?
+    if set.to_u64() != msrs[0] { fail host.Error { op: .SetRegister, code: set.to_i64() } }
+    let _ = on(.SetRegister, try KvmSys.ioctl_in(fd, KVM_SET_FPU, vmm.x86.boot_fpu()))?
+    let lapic: [u64; 128] = [0; 128]
+    let _ = on(.GetRegister, try KvmSys.ioctl_out(fd, KVM_GET_LAPIC, mut lapic))?
+    vmm.x86.wire_lapic(mut lapic)
+    let _ = on(.SetRegister, try KvmSys.ioctl_in(fd, KVM_SET_LAPIC, lapic))?
+}
+
+/// Reports a port access as one to the address `vmm.x86.PORTS` and up, or
+/// `.None` if nobody needs to hear of it.
+priv fn port_exit(cpu: host.Cpu) -> Option<vmm.Exit> needs { host.RamSys } {
+    // `direction` (1 is out), `size` and `port`.
+    let what = host.RamSys.load32(cpu.page + RUN_IO_DIRECTION)
+    let size = (what >> 8 & 0xff).to_u8()
+    let port = (what >> 16).to_u64()
+    let count = host.RamSys.load32(cpu.page + RUN_IO_COUNT)
+    let data = cpu.page + host.RamSys.load64(cpu.page + RUN_IO_DATA_OFFSET)
+    let at = vmm.x86.PORTS + port
+    if what & 0xff == 0 {
+        if count == 1 { return .Some(.Read { at, size }) }
+        // No device here answers string input: it reads as zeros.
+        let _ = host.RamSys.copy_in(data, std.bytes.Bytes.zeroed(count.to_u64() * size.to_u64()))
+        return .None
+    }
+    // Firecracker's ports ignore string output too.
+    if count != 1 { return .None }
+    let value = host.RamSys.load32(data).to_u64() & ((1 << (size.to_u64() * 8)) - 1)
+    .Some(if vmm.x86.resets(port, size, value) { .Reset } else { .Write { at, size, value } })
+}

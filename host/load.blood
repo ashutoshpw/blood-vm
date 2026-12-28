@@ -1,0 +1,14 @@
+/// Loads parts of files into guest memory.
+namespace host
+
+/// The page size of every x86-64 host.
+/// Puts `p` in guest memory: exactly its bytes, whatever surrounds them in the
+/// file.
+pub fn Memory.load(m: Memory, fd: i32, p: vmm.x86.Piece) needs { RamSys, IoSys } fails { vmm.BadAddress, vmm.DiskError, std.os.Errno } {
+    let done: u64 = 0
+    while done < p.len {
+        let n = std.num.min(p.len - done, 1 << 30)
+        move_all(m, fd, p.from + done, [vmm.virtio.Segment { at: p.at + done, len: n.to_u32() }], false)?
+        done += n
+    }
+}
