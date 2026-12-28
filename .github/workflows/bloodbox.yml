@@ -1,0 +1,51 @@
+name: BloodBox
+on:
+  pull_request:
+    paths:
+      - tests/bloodbox/**
+      - .github/workflows/bloodbox.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sandbox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: { persist-credentials: false }
+      - name: Build BloodVM
+        run: |
+          test -c /dev/kvm
+          tools/setup.sh
+          PATH="$PWD/.toolchain/blood/bin:$PATH" PROGRAMS=bloodvm tools/build-linux.sh x86_64
+      - name: Prepare disposable BloodBox checkout and test Rust server
+        run: bash tests/bloodbox/check.sh "$RUNNER_TEMP/box"
+      - name: Build static guest agent
+        working-directory: ${{ runner.temp }}/box/rust
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --locked --release -p bloodbox-agent --target x86_64-unknown-linux-musl
+      - name: Install fresh guest and run BloodBox sandbox lifecycle
+        run: |
+          monitor="$PWD/.build/bloodvm-x86_64"
+          cd "$RUNNER_TEMP/box"
+          # Never reuse an installation, disk or snapshot from another monitor.
+          sudo test ! -e /var/lib/bloodbox
+          sudo test ! -e /etc/bloodbox
+          sudo BLOODVM="$monitor" deploy/install.sh
+          printf 'BLOODBOX_MEMORY_MB=1024\nBLOODBOX_MEMORY_OVERSELL=2\n' | sudo tee -a /etc/bloodbox/bloodbox.env
+          sudo systemctl restart bloodbox
+          key=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
+          test -n "$key"
+          echo "::add-mask::$key"
+          for _ in {1..50}; do
+            curl -fs -m 2 http://127.0.0.1:8080/healthz && break
+            sleep 0.2
+          done
+          sudo BLOODBOX_API_KEY="$key" BLOODBOX_CLI="$PWD/rust/target/release/bloodbox" timeout 600 scripts/e2e.sh firecracker
+      - name: Diagnose monitor and network failures
+        if: failure()
+        run: |
+          sudo journalctl -u bloodbox -u bloodbox-network --no-pager -n 100
+          sudo nft list table inet bloodbox || true
