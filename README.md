@@ -8,9 +8,9 @@ You can boot a guest from a JSON file or control it over a Unix socket. BloodVM 
 
 > **Experimental.** Run only trusted guests. BloodVM has not undergone a security audit.
 
-[![Animated preview of BloodVM booting a Linux microVM from a configuration file](docs/media/bloodvm.webp)](docs/media/bloodvm.mp4)
+[![BloodVM copies memory pages from a running Linux microVM into a snapshot](docs/media/bloodvm.webp)](docs/media/bloodvm.mp4)
 
-[Watch the 24-second launch video](docs/media/bloodvm.mp4) to see how to boot a guest, control it through the API and prepare a snapshot while Linux runs.
+[Watch the 23-second animation](docs/media/bloodvm.mp4) to follow a Firecracker API request through boot, live snapshot preparation and restore into a second microVM.
 
 ## Quickstart
 
